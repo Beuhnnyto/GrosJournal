@@ -1,64 +1,51 @@
-"""Stockage brut (fichiers) et propre (PostgreSQL)."""
+"""Stockage brut : un fichier JSON par article, dans data/articles_bruts/<source>/<id>.json."""
 
 import json
-from datetime import datetime
+import os
 from pathlib import Path
 
-import psycopg
-
+from gazette.parse import filtrer_payload
 from gazette.sources import Source
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS articles (
-    id           text PRIMARY KEY,
-    source       text NOT NULL,
-    source_type  text NOT NULL,
-    region       text NOT NULL,
-    title        text NOT NULL,
-    summary      text NOT NULL DEFAULT '',
-    url          text NOT NULL,
-    published_at timestamptz,
-    fetched_at   timestamptz NOT NULL,
-    inserted_at  timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS articles_published_at_idx ON articles (published_at);
-CREATE INDEX IF NOT EXISTS articles_source_idx ON articles (source);
-"""
 
-INSERT = """
-INSERT INTO articles
-    (id, source, source_type, region, title, summary, url, published_at, fetched_at)
-VALUES
-    (%(id)s, %(source)s, %(source_type)s, %(region)s, %(title)s, %(summary)s, %(url)s,
-     %(published_at)s, %(fetched_at)s)
-ON CONFLICT (id) DO NOTHING
-"""
+def chemin_article(data_dir: Path, source: Source, article_id: str) -> Path:
+    return data_dir / "articles_bruts" / source.slug / f"{article_id}.json"
 
 
-def write_raw(
-    data_dir: Path, source: Source, fetched_at: datetime, content: bytes, articles: list[dict]
-) -> Path:
-    """Écrit le flux tel que reçu (.xml) et les articles parsés (.json) ; renvoie le .json."""
-    day_dir = data_dir / "raw" / fetched_at.strftime("%Y-%m-%d")
-    day_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{source.slug}-{fetched_at.strftime('%H%M%S')}"
-    (day_dir / f"{stem}.xml").write_bytes(content)
-    json_path = day_dir / f"{stem}.json"
-    json_path.write_text(json.dumps(articles, ensure_ascii=False, indent=2), encoding="utf-8")
-    return json_path
+def _ecrire_atomique(path: Path, article: dict) -> None:
+    # On écrit à côté puis on renomme. Un plantage au milieu laisse au pire un .tmp (écrasé au
+    # prochain passage), jamais un .json tronqué qui bloquerait l'article pour toujours.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(article, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def ensure_schema(conn: psycopg.Connection) -> None:
-    conn.execute(SCHEMA)
-    conn.commit()
+def ecrire_article(data_dir: Path, source: Source, article: dict) -> bool:
+    """Écrit l'article s'il n'existe pas encore ; renvoie True s'il a été écrit.
+
+    Le nom du fichier est l'id, calculé sur (source, lien) : « déjà collecté ? » revient à
+    « le fichier existe-t-il ? ». C'est ce qui garantit zéro doublon d'un passage à l'autre.
+    """
+    path = chemin_article(data_dir, source, article["id"])
+    if path.exists():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ecrire_atomique(path, article)
+    return True
 
 
-def insert_articles(conn: psycopg.Connection, articles: list[dict]) -> int:
-    """Insère les nouveaux articles ; renvoie le nombre de lignes réellement ajoutées."""
-    inserted = 0
-    with conn.cursor() as cur:
-        for article in articles:
-            cur.execute(INSERT, article)
-            inserted += cur.rowcount
-    conn.commit()
-    return inserted
+def nettoyer_payloads(data_dir: Path) -> int:
+    """Applique les règles actuelles du payload aux fichiers déjà écrits.
+
+    Un article n'est jamais réécrit par la collecte : quand on interdit un nouveau champ (images,
+    crédits photo…), les anciens fichiers le gardent. Cette fonction les corrige, et seulement
+    eux. Renvoie le nombre de fichiers réécrits ; la relancer ne change plus rien.
+    """
+    reecrits = 0
+    for path in sorted((data_dir / "articles_bruts").glob("*/*.json")):
+        article = json.loads(path.read_text(encoding="utf-8"))
+        payload = filtrer_payload(article.get("payload", {}))
+        if payload != article.get("payload", {}):
+            _ecrire_atomique(path, {**article, "payload": payload})
+            reecrits += 1
+    return reecrits

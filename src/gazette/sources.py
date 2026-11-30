@@ -15,6 +15,7 @@ class Source:
     type: str
     region: str
     url: str
+    actif: bool = True
 
     @property
     def slug(self) -> str:
@@ -28,12 +29,19 @@ def load_sources(path: Path, only_active: bool = True) -> list[Source]:
     # utf-8-sig : accepte le BOM ajouté par Excel / LibreOffice
     with path.open(encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
-            if only_active and row.get("actif", "oui").strip().lower() != "oui":
+            actif = row.get("actif", "oui").strip().lower() == "oui"
+            if only_active and not actif:
                 continue
             match = URL_RE.search(row["acces"])
             if match is None:
                 raise ValueError(f"Pas d'URL dans la colonne acces pour {row['nom']!r}")
             sources.append(
-                Source(name=row["nom"], type=row["type"], region=row["region"], url=match.group())
+                Source(
+                    name=row["nom"],
+                    type=row["type"],
+                    region=row["region"],
+                    url=match.group(),
+                    actif=actif,
+                )
             )
     return sources
