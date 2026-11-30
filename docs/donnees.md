@@ -51,7 +51,35 @@ par le collecteur.
 Alembic ajoute sa propre table, `alembic_version`, qui contient la version du schéma (`0002`).
 La migration `0002_retire_articles` supprime la table `articles` du TD 2.
 
-## 3. Ce qui compte comme quoi, dans le journal
+## 3. Journal structuré : `data/journal/collecte-AAAA-MM-JJ.jsonl`
+
+Un fichier par jour (UTC), au format **JSON Lines** : une ligne = un objet JSON, ajoutée à chaque
+passage. La même information existe en clair dans les logs Prefect (`Le Monde | ok | reçus=…`) ;
+ce fichier-ci est fait pour être relu par un programme.
+
+**Une ligne par source et par passage** (`"evenement": "source_collectee"`) :
+
+| Champ | Type | Sens |
+|---|---|---|
+| `horodatage` | date ISO 8601, UTC | début du passage |
+| `evenement` | texte | `source_collectee` |
+| `source` | texte | nom de la source |
+| `statut` | texte | `ok`, `inchange` (304), `echec` ou `sommeil` |
+| `recus`, `ecrits`, `ignores` | entier | voir § 4 |
+| `duree_s` | nombre | secondes, 3 décimales |
+| `echecs_consecutifs` | entier | **après** ce passage |
+| `erreur` | texte ou `null` | message de l'échec ; pour une source en sommeil, l'erreur qui l'a endormie |
+
+**Une ligne de compteurs par passage** (`"evenement": "passage_termine"`) : `horodatage`,
+`sources`, `ok`, `inchange`, `echec`, `sommeil`, `recus`, `ecrits`, `ignores`, `duree_s`.
+
+Exemple : combien d'échecs par source aujourd'hui ?
+
+```bash
+python -c "import json,collections,sys; c=collections.Counter(e['source'] for e in map(json.loads, open(sys.argv[1], encoding='utf-8')) if e.get('statut')=='echec'); print(c)" data/journal/collecte-2026-11-30.jsonl
+```
+
+## 4. Ce qui compte comme quoi, dans le journal
 
 | Mot | Sens |
 |---|---|
