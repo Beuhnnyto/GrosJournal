@@ -44,6 +44,10 @@ fois le problème réglé : `docker compose exec worker gazette reveiller "Le Mo
 
 Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
 appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
+Le payload ne garde ni le texte intégral, ni les images, ni les commentaires, ni les noms de
+personnes. Si ces règles changent : `docker compose exec worker gazette nettoyer-brut` les applique
+aux fichiers déjà écrits.
+
 Créer une migration : `uv run alembic revision -m "ce qu'elle fait"`.
 
 Arrêter : `docker compose down` (ajouter `-v` pour effacer aussi la base).

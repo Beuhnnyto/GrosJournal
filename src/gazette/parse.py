@@ -14,18 +14,28 @@ from gazette.sources import Source
 
 SUMMARY_MAX_CHARS = 300
 
-# Retirés du payload : les personnes (RGPD) et le corps de l'article (« pas le texte »).
+# Retirés du payload (feuille de route : « pas le texte intégral, pas les images, pas les
+# commentaires ») et tout nom de personne (RGPD : auteur, contributeurs, crédit photo).
 CHAMPS_INTERDITS = frozenset(
     {
+        # personnes
         "author",
         "authors",
         "author_detail",
         "contributors",
         "publisher",
         "publisher_detail",
+        "credit",  # <media:credit> : le nom du photographe
+        # texte intégral
         "content",
+        # commentaires
+        "comments",
+        "slash_comments",
+        "wfw_commentrss",
     }
 )
+# Tous les champs Media RSS (<media:content>, <media:thumbnail>, <media:credit>…) : des images
+PREFIXES_INTERDITS = ("media_",)
 
 
 @dataclass(frozen=True)
@@ -81,11 +91,30 @@ def _rubrique(entry: feedparser.FeedParserDict) -> str | None:
     return None
 
 
+def _lien_autorise(lien: dict) -> bool:
+    # <enclosure> = pièce jointe (image d'illustration, parfois audio ou vidéo) : on n'en veut pas
+    return lien.get("rel") != "enclosure" and not str(lien.get("type", "")).startswith("image/")
+
+
+def filtrer_payload(item: dict) -> dict:
+    """Retire d'un item les champs interdits et les liens vers des images.
+
+    Sert à la collecte, et à nettoyer les fichiers écrits avant qu'un champ soit interdit.
+    """
+    gardes = {
+        k: v
+        for k, v in item.items()
+        if k not in CHAMPS_INTERDITS and not k.startswith(PREFIXES_INTERDITS)
+    }
+    if "links" in gardes:
+        gardes["links"] = [lien for lien in gardes["links"] if _lien_autorise(lien)]
+    return gardes
+
+
 def _payload(entry: feedparser.FeedParserDict) -> dict:
-    """L'item tel que lu par feedparser, sans les champs interdits, réduit à du JSON pur."""
-    gardes = {k: v for k, v in entry.items() if k not in CHAMPS_INTERDITS}
+    """L'item tel que lu par feedparser, filtré, réduit à du JSON pur."""
     # default=str : filet de sécurité pour un type que JSON ne connaîtrait pas
-    return json.loads(json.dumps(gardes, ensure_ascii=False, default=str))
+    return json.loads(json.dumps(filtrer_payload(entry), ensure_ascii=False, default=str))
 
 
 def parse_feed(content: bytes, source: Source, recupere_le: datetime) -> Lecture:

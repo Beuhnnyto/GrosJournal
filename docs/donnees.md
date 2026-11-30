@@ -19,7 +19,11 @@ reparaît dans le flux, il est compté comme *ignoré* et son fichier n'est pas 
 | `publie_le` | date ISO 8601, UTC, ou `null` | `<pubDate>` / `<published>`, sinon `<updated>` | `2026-11-13T10:42:43+00:00` | Converti en UTC. `null` si le flux ne donne pas de date : le repli sur `recupere_le` se fera au TD 4. |
 | `recupere_le` | date ISO 8601, UTC | horloge du collecteur | `2026-11-30T06:30:02+00:00` | Début du passage qui a **le premier** collecté l'article. |
 | `rubrique` | texte ou `null` | 1ʳᵉ `<category>` / `<category term>` | `International` | `null` si le flux n'en donne pas (Ouest-France, par exemple). |
-| `payload` | objet JSON | l'item entier, tel que lu par feedparser | `{"title": …, "links": […], …}` | Sert à retrouver un champ qu'on n'aurait pas extrait. **Retirés :** `author`, `authors`, `author_detail`, `contributors`, `publisher`, `publisher_detail` (RGPD) et `content` (souvent le texte intégral : on ne garde jamais le corps de l'article). |
+| `payload` | objet JSON | l'item entier, tel que lu par feedparser | `{"title": …, "links": […], …}` | Sert à retrouver un champ qu'on n'aurait pas extrait. Bornes de la feuille de route (« pas le texte intégral, pas les images, pas les commentaires ») et RGPD — **retirés :** les personnes (`author`, `authors`, `author_detail`, `contributors`, `publisher`, `publisher_detail`, `credit`), le texte intégral (`content`), les images (tous les champs `media_*` : `media_content`, `media_thumbnail`, `media_credit`… et, dans `links`, les pièces jointes `enclosure` et liens `image/*`), les commentaires (`comments`, `slash_comments`, `wfw_commentrss`). |
+
+**Règles qui changent :** un fichier n'est jamais réécrit par la collecte. Si on interdit un nouveau
+champ du payload, `gazette nettoyer-brut` l'applique aux fichiers déjà écrits (seuls les fichiers
+concernés sont réécrits ; la relancer ne change plus rien).
 
 **RSS et Atom ne nomment pas les champs de la même façon** (`pubDate` / `updated`, `description` /
 `summary`, `guid` / `id`). feedparser les ramène à des noms communs, et nos fichiers n'ont qu'un
