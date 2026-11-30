@@ -1,64 +1,71 @@
-"""Flow Prefect : collecte de toutes les sources actives."""
+"""Flow Prefect : un passage de collecte sur toutes les sources actives."""
 
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
 from prefect import flow, get_run_logger, task
 
+from gazette.collect import Bilan, EtatSource, apres_passage, collecter, ligne_journal, ligne_totaux
 from gazette.config import Settings
-from gazette.fetch import fetch
-from gazette.parse import parse_feed
+from gazette.db import enregistrer_etat, lire_etats, synchroniser_sources
 from gazette.sources import load_sources
-from gazette.storage import ensure_schema, insert_articles, write_raw
 
 
-@task(name="fetch-feed", task_run_name="fetch-{slug}", retries=3, retry_delay_seconds=[10, 30, 60])
-def fetch_feed(slug: str, url: str, user_agent: str, timeout: float) -> bytes:
-    return fetch(url, user_agent, timeout)
+# Pas de `retries` Prefect : la reprise est faite dans fetch.telecharger, qui sait distinguer
+# une panne passagère (503 : on réessaie) d'une panne définitive (404 : on n'insiste pas).
+@task(name="collecter-source", task_run_name="collecter-{etat.source.slug}")
+def collecter_source(etat: EtatSource, settings: Settings, maintenant: datetime) -> Bilan:
+    return collecter(
+        etat,
+        data_dir=settings.data_dir,
+        user_agent=settings.user_agent,
+        timeout=settings.http_timeout,
+        maintenant=maintenant,
+    )
 
 
 @flow(name="ingest-feeds")
-def ingest_feeds(sources_path: str | None = None) -> dict[str, int]:
-    """Lit chaque flux, l'archive en brut puis insère les articles dans PostgreSQL.
+def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
+    """Collecte chaque source active ; met à jour la table `sources`.
 
-    Une source en échec n'empêche pas les autres d'être traitées ; le run finit
-    en échec à la fin s'il y en a eu au moins une.
+    Une source en échec n'empêche pas les autres d'être collectées. Le run finit en échec
+    (rouge dans Prefect) si au moins une source a échoué pendant ce passage.
     """
     logger = get_run_logger()
     settings = Settings.from_env()
-    sources = load_sources(Path(sources_path) if sources_path else settings.sources_path)
-    fetched_at = datetime.now(UTC)
+    toutes = load_sources(Path(sources_path) if sources_path else settings.sources_path, False)
+    maintenant = datetime.now(UTC)
 
-    futures = [
-        (s, fetch_feed.submit(s.slug, s.url, settings.user_agent, settings.http_timeout))
-        for s in sources
-    ]
-
-    inserted: dict[str, int] = {}
-    failures: list[str] = []
     with psycopg.connect(settings.database_url) as conn:
-        ensure_schema(conn)
-        for source, future in futures:
-            try:
-                content = future.result()
-                articles = parse_feed(content, source, fetched_at)
-                path = write_raw(settings.data_dir, source, fetched_at, content, articles)
-                inserted[source.name] = insert_articles(conn, articles)
-            except Exception as exc:
-                logger.error("%s : échec (%s)", source.name, exc)
-                failures.append(source.name)
-                continue
-            if not articles:
-                logger.warning("%s : 0 article dans le flux", source.name)
-            logger.info(
-                "%s : %d articles lus, %d nouveaux -> %s",
-                source.name,
-                len(articles),
-                inserted[source.name],
-                path,
-            )
+        synchroniser_sources(conn, toutes)
+        etats = lire_etats(conn, [s for s in toutes if s.actif])
 
-    if failures:
-        raise RuntimeError(f"Sources en échec : {', '.join(failures)}")
-    return inserted
+        # une tâche par source : chaque source est un éditeur différent, donc une seule
+        # requête à la fois par éditeur (pas de « parallélisme sauvage »)
+        futures = {
+            etat.source.name: collecter_source.submit(etat, settings, maintenant)
+            for etat in etats
+            if not etat.en_sommeil
+        }
+
+        bilans: dict[str, Bilan] = {}
+        for etat in etats:
+            if etat.en_sommeil:
+                bilan = Bilan("sommeil")
+                # à chaque passage, pour que quelqu'un le voie
+                logger.error(ligne_journal(etat, bilan))
+            else:
+                bilan = futures[etat.source.name].result()
+                nouvel_etat = apres_passage(etat, bilan, maintenant)
+                enregistrer_etat(conn, nouvel_etat)
+                log = logger.error if bilan.statut == "echec" else logger.info
+                log(ligne_journal(nouvel_etat, bilan))
+            bilans[etat.source.name] = bilan
+
+    logger.info(ligne_totaux(list(bilans.values())))
+    echecs = [nom for nom, b in bilans.items() if b.statut == "echec"]
+    if echecs:
+        raise RuntimeError(f"Sources en échec pendant ce passage : {', '.join(echecs)}")
+    return {nom: asdict(b) for nom, b in bilans.items()}

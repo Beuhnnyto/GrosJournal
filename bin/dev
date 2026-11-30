@@ -9,10 +9,10 @@ docker compose up --build --detach --wait "$@"
 cat <<MSG
 
   Prefect UI   http://localhost:${PREFECT_PORT:-4200}
-  Collecter    docker compose exec worker gazette ingest
-               (ou bouton « Run » du déploiement ingest-feeds/quotidien dans l'UI)
-  Résultats    data/raw/AAAA-MM-JJ/*.json  et  table articles :
-               docker compose exec postgres psql -U gazette -c 'select source, count(*) from articles group by 1'
+  Collecter    automatique toutes les 30 min ; tout de suite : docker compose exec worker gazette ingest
+               (ou bouton « Run » du déploiement ingest-feeds/toutes-les-30-min dans l'UI)
+  Résultats    data/articles_bruts/<source>/*.json
+  État         docker compose exec worker gazette etat
   Logs         docker compose logs -f worker
   Arrêter      docker compose down
 MSG

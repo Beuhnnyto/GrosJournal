@@ -1,51 +1,75 @@
+import json
 from datetime import UTC, datetime
 
 import pytest
 
-from gazette.parse import SUMMARY_MAX_CHARS, article_id, html_to_text, parse_feed, truncate
+from gazette.parse import (
+    SUMMARY_MAX_CHARS,
+    article_id,
+    html_to_text,
+    parse_feed,
+    truncate,
+)
 from gazette.sources import Source
 
-FETCHED_AT = datetime(2026, 11, 13, 13, 37, tzinfo=UTC)
+RECUPERE_LE = datetime(2026, 11, 13, 13, 37, tzinfo=UTC)
 LE_MONDE = Source("Le Monde", "PQN", "National", "https://www.lemonde.fr/rss/une.xml")
 OUEST_FRANCE = Source("Ouest-France", "PQR", "Bretagne", "https://www.ouest-france.fr/rss/une")
 
-EXPECTED_KEYS = {
+# Les champs demandés par la consigne du TD 3 (articles_bruts/)
+CHAMPS = {
     "id",
     "source",
-    "source_type",
-    "region",
-    "title",
-    "summary",
-    "url",
-    "published_at",
-    "fetched_at",
+    "lien",
+    "titre",
+    "resume",
+    "publie_le",
+    "recupere_le",
+    "rubrique",
+    "payload",
 }
 
 
 def test_parse_le_monde_fixture(fixtures_dir):
-    articles = parse_feed((fixtures_dir / "le-monde-une.xml").read_bytes(), LE_MONDE, FETCHED_AT)
+    lecture = parse_feed((fixtures_dir / "le-monde-une.xml").read_bytes(), LE_MONDE, RECUPERE_LE)
 
-    assert len(articles) == 16
-    first = articles[0]
-    assert set(first) == EXPECTED_KEYS
+    assert lecture.recus == 16
+    assert len(lecture.articles) == 16
+    first = lecture.articles[0]
+    assert set(first) == CHAMPS
     assert first["source"] == "Le Monde"
-    assert first["source_type"] == "PQN"
-    assert first["title"] == "Ce que l’on sait de la panne d’Outlook et de Microsoft 365"
-    assert first["url"].startswith("https://www.lemonde.fr/pixels/article/2026/11/13/")
-    assert first["id"] == article_id(first["url"])
+    assert first["titre"] == "Ce que l’on sait de la panne d’Outlook et de Microsoft 365"
+    assert first["lien"].startswith("https://www.lemonde.fr/pixels/article/2026/11/13/")
+    assert first["id"] == article_id("Le Monde", first["lien"])
     # 11:42:43 +0100 dans le flux -> normalisé en UTC
-    assert first["published_at"] == "2026-11-13T10:42:43+00:00"
-    assert first["fetched_at"] == FETCHED_AT.isoformat()
+    assert first["publie_le"] == "2026-11-13T10:42:43+00:00"
+    assert first["recupere_le"] == RECUPERE_LE.isoformat()
 
 
 def test_parse_ouest_france_fixture(fixtures_dir):
     content = (fixtures_dir / "ouest-france-une.xml").read_bytes()
-    articles = parse_feed(content, OUEST_FRANCE, FETCHED_AT)
+    articles = parse_feed(content, OUEST_FRANCE, RECUPERE_LE).articles
 
     assert len(articles) == 10
-    assert all(a["title"] and a["url"] and a["published_at"] for a in articles)
-    assert all(len(a["summary"]) <= SUMMARY_MAX_CHARS for a in articles)
+    assert all(a["titre"] and a["lien"] and a["publie_le"] for a in articles)
+    assert all(len(a["resume"]) <= SUMMARY_MAX_CHARS for a in articles)
     assert len({a["id"] for a in articles}) == len(articles)
+    # Ouest-France met le texte dans <content:encoded> : il ne doit pas finir dans le brut
+    assert all("content" not in a["payload"] for a in articles)
+
+
+def test_payload_serialisable(fixtures_dir):
+    # feedparser met des time.struct_time dans l'item : le JSON doit quand même passer
+    for name, source in [("le-monde-une.xml", LE_MONDE), ("ouest-france-une.xml", OUEST_FRANCE)]:
+        for article in parse_feed((fixtures_dir / name).read_bytes(), source, RECUPERE_LE).articles:
+            json.dumps(article, ensure_ascii=False)
+
+
+def test_meme_lien_deux_sources_ids_differents():
+    # clé naturelle (source, lien) : une dépêche reprise par deux titres = deux articles
+    lien = "https://exemple.fr/afp-depeche"
+    assert article_id("Le Monde", lien) != article_id("Le Figaro", lien)
+    assert article_id("Le Monde", lien) == article_id("Le Monde", lien)
 
 
 FEED_WITH_EDGE_CASES = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -58,6 +82,8 @@ FEED_WITH_EDGE_CASES = b"""<?xml version="1.0" encoding="UTF-8"?>
       <description>&lt;p&gt;Un &lt;a href="x"&gt;chap\xc3\xb4&lt;/a&gt;
         avec   espaces&lt;/p&gt;</description>
       <dc:creator>Jeanne Dupont</dc:creator>
+      <category>Sport</category>
+      <category>Football</category>
     </item>
     <item>
       <title>Sans lien</title>
@@ -71,20 +97,34 @@ FEED_WITH_EDGE_CASES = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 
 def test_parse_edge_cases():
-    articles = parse_feed(FEED_WITH_EDGE_CASES, LE_MONDE, FETCHED_AT)
+    lecture = parse_feed(FEED_WITH_EDGE_CASES, LE_MONDE, RECUPERE_LE)
 
-    assert len(articles) == 1  # items sans titre ou sans lien ignorés
-    article = articles[0]
-    assert article["title"] == "Titre & gras"
-    assert article["summary"] == "Un chapô avec espaces"
-    assert article["url"] == "https://exemple.fr/a"
-    assert article["published_at"] is None  # pas de date : le repli se fera au nettoyage
-    assert "Dupont" not in str(article)  # jamais l'auteur (RGPD)
+    assert lecture.recus == 3
+    assert len(lecture.articles) == 1  # items sans titre ou sans lien ignorés
+    article = lecture.articles[0]
+    assert article["titre"] == "Titre & gras"
+    assert article["resume"] == "Un chapô avec espaces"
+    assert article["lien"] == "https://exemple.fr/a"
+    assert article["publie_le"] is None  # pas de date : le repli se fera au nettoyage
+    assert "Dupont" not in json.dumps(article, ensure_ascii=False)  # jamais l'auteur (RGPD)
+
+
+def test_rubrique():
+    article = parse_feed(FEED_WITH_EDGE_CASES, LE_MONDE, RECUPERE_LE).articles[0]
+    assert article["rubrique"] == "Sport"  # la première catégorie du flux
+
+
+def test_rubrique_absente(fixtures_dir):
+    # le flux Ouest-France n'a pas de <category>
+    content = (fixtures_dir / "ouest-france-une.xml").read_bytes()
+    assert all(
+        a["rubrique"] is None for a in parse_feed(content, OUEST_FRANCE, RECUPERE_LE).articles
+    )
 
 
 def test_parse_garbage_raises():
     with pytest.raises(ValueError, match="Flux illisible"):
-        parse_feed(b"<html>Access Denied</html", LE_MONDE, FETCHED_AT)
+        parse_feed(b"<html>Access Denied</html", LE_MONDE, RECUPERE_LE)
 
 
 def test_html_to_text():

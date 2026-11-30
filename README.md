@@ -3,8 +3,10 @@
 Chaque matin, une « édition » qui répond à une question : **de quoi parlent les rédactions
 françaises aujourd'hui ?** Voir la [note de cadrage](docs/cadrage.md).
 
-État actuel (TD 2) : collecte des flux RSS de `sources.csv`, orchestrée par **Prefect**,
-stockée en brut (fichiers) et dans **PostgreSQL**.
+État actuel (TD 3) : collecte des flux RSS de `sources.csv` **toutes les 30 min**, orchestrée par
+**Prefect**. Les articles bruts sont des fichiers JSON (un par article, zéro doublon) ; la table
+`sources` de **PostgreSQL** suit, pour chaque flux, la dernière réussite et les échecs. Une source
+qui échoue 3 fois de suite est mise en sommeil. Champs décrits dans [docs/donnees.md](docs/donnees.md).
 
 ## Lancer (seul Docker est requis)
 
@@ -17,30 +19,39 @@ bin/dev
 
 | Service    | Rôle                                                                      |
 |------------|---------------------------------------------------------------------------|
-| `postgres` | bases `gazette` (articles) et `prefect` (historique des runs)             |
+| `postgres` | bases `gazette` (table `sources`) et `prefect` (historique des runs)      |
 | `prefect`  | serveur Prefect, UI sur <http://localhost:4200>                           |
-| `worker`   | sert le flow `ingest-feeds`, planifié tous les jours à 5 h 30 (Paris)     |
+| `worker`   | migre la base, puis sert le flow `ingest-feeds` toutes les 30 min         |
 
 Lancer une collecte tout de suite :
 
 ```bash
 docker compose exec worker gazette ingest
-# ou : docker compose exec worker prefect deployment run 'ingest-feeds/quotidien'
+# ou : docker compose exec worker prefect deployment run 'ingest-feeds/toutes-les-30-min'
 ```
 
 Résultats :
 
-- `data/raw/AAAA-MM-JJ/<source>-HHMMSS.xml` : le flux tel que reçu ;
-- `data/raw/AAAA-MM-JJ/<source>-HHMMSS.json` : les articles parsés ;
-- table `articles` dans Postgres (un article = une URL, les doublons sont ignorés) :
-  `docker compose exec postgres psql -U gazette -c 'select source, count(*) from articles group by 1'`.
+- `data/articles_bruts/<source>/<id>.json` : un fichier par article, `id` = empreinte de
+  `(source, lien)`. Un article déjà collecté n'est jamais réécrit : deux passages, zéro doublon ;
+- une ligne de journal par source à chaque passage (`docker compose logs -f worker`) :
+  `Le Monde | ok | reçus=30 écrits=4 ignorés=26 | 0.42 s` ;
+- l'état des sources (articles par source, dernière réussite, échecs, sommeil) :
+  `docker compose exec worker gazette etat`.
+
+Une source en sommeil (3 échecs de suite) n'est plus interrogée et l'écrit à chaque passage ; une
+fois le problème réglé : `docker compose exec worker gazette reveiller "Le Monde"`.
+
+Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
+appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
+Créer une migration : `uv run alembic revision -m "ce qu'elle fait"`.
 
 Arrêter : `docker compose down` (ajouter `-v` pour effacer aussi la base).
 
 ### Ce PC comme serveur
 
-La stack tourne en continu (`restart: unless-stopped`) : le flow se déclenche à 5 h 30 tant que
-Docker tourne. Par défaut, l'UI et Postgres ne sont joignables que depuis ce PC. Pour ouvrir
+La stack tourne en continu (`restart: unless-stopped`) : le flow se déclenche toutes les 30 min
+tant que Docker tourne. Par défaut, l'UI et Postgres ne sont joignables que depuis ce PC. Pour ouvrir
 l'UI au réseau local : `cp .env.example .env`, mettre `BIND_ADDR=0.0.0.0`, puis relancer `bin/dev`.
 Le serveur Prefect n'a pas d'authentification : on ne l'expose pas sur Internet.
 
@@ -56,11 +67,14 @@ et `pytest`. Si `uv` est installé : `uv sync` puis `uv run pytest`.
 ## Arborescence
 
 ```
-src/gazette/   sources.py (lecture de sources.csv) · fetch.py · parse.py · storage.py
-               flows.py (flow Prefect) · cli.py (commande `gazette`)
-tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés
+src/gazette/   sources.py (lecture de sources.csv) · fetch.py (téléchargement, reprise)
+               parse.py (flux -> articles) · storage.py (fichiers bruts)
+               collect.py (un passage pour une source, sommeil) · db.py (table sources)
+               migrations/ (Alembic) · flows.py (flow Prefect) · cli.py (commande `gazette`)
+tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés ;
+               tests/serveur.py = serveur HTTP local (tests « source en panne », « deux passages »)
 infra/         init Postgres
-docs/          cadrage, CI/CD, sources
+docs/          cadrage, CI/CD, données, qualité
 bin/           dev, test
 ```
 
