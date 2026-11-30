@@ -36,18 +36,20 @@ Résultats :
   `(source, lien)`. Un article déjà collecté n'est jamais réécrit : deux passages, zéro doublon ;
 - une ligne de journal par source à chaque passage (`docker compose logs -f worker`) :
   `Le Monde | ok | reçus=30 écrits=4 ignorés=26 | 0.42 s` ;
+- le même journal en JSON, une ligne par source et par passage, pour les programmes :
+  `data/journal/collecte-AAAA-MM-JJ.jsonl` ;
 - l'état des sources (articles par source, dernière réussite, échecs, sommeil) :
   `docker compose exec worker gazette etat`.
 
 Une source en sommeil (3 échecs de suite) n'est plus interrogée et l'écrit à chaque passage ; une
 fois le problème réglé : `docker compose exec worker gazette reveiller "Le Monde"`.
 
-Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
-appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
 Le payload ne garde ni le texte intégral, ni les images, ni les commentaires, ni les noms de
 personnes. Si ces règles changent : `docker compose exec worker gazette nettoyer-brut` les applique
 aux fichiers déjà écrits.
 
+Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
+appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
 Créer une migration : `uv run alembic revision -m "ce qu'elle fait"`.
 
 Arrêter : `docker compose down` (ajouter `-v` pour effacer aussi la base).
@@ -74,6 +76,7 @@ et `pytest`. Si `uv` est installé : `uv sync` puis `uv run pytest`.
 src/gazette/   sources.py (lecture de sources.csv) · fetch.py (téléchargement, reprise)
                parse.py (flux -> articles) · storage.py (fichiers bruts)
                collect.py (un passage pour une source, sommeil) · db.py (table sources)
+               journal.py (journal JSON Lines)
                migrations/ (Alembic) · flows.py (flow Prefect) · cli.py (commande `gazette`)
 tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés ;
                tests/serveur.py = serveur HTTP local (tests « source en panne », « deux passages »)
