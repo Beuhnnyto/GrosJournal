@@ -6,6 +6,7 @@ import pytest
 from gazette.parse import (
     SUMMARY_MAX_CHARS,
     article_id,
+    filtrer_payload,
     html_to_text,
     parse_feed,
     truncate,
@@ -138,3 +139,63 @@ def test_truncate_cuts_on_word_boundary():
     assert result.endswith("…")
     assert result == "mot mot mot mot…"
     assert truncate("court", 20) == "court"
+
+
+# Ce que la feuille de route exclut : « pas le texte intégral, pas les images, pas les
+# commentaires ».
+# Calqué sur ce que publient réellement Le Monde / Le Figaro (media:) et Ouest-France (enclosure).
+FEED_AVEC_MEDIAS = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"
+     xmlns:slash="http://purl.org/rss/1.0/modules/slash/"
+     xmlns:wfw="http://wellformedweb.org/CommentAPI/">
+  <channel>
+    <title>Test</title>
+    <item>
+      <title>Un titre</title>
+      <link>https://exemple.fr/article</link>
+      <description>Le chapo.</description>
+      <media:content url="https://img.exemple.fr/photo.jpg" medium="image" width="644">
+        <media:credit scheme="urn:ebu">Jean Photographe / AFP</media:credit>
+        <media:description>Une photo</media:description>
+      </media:content>
+      <media:thumbnail url="https://img.exemple.fr/mini.jpg"/>
+      <enclosure url="https://img.exemple.fr/une.jpg" type="image/jpeg" length="0"/>
+      <comments>https://exemple.fr/article#commentaires</comments>
+      <slash:comments>42</slash:comments>
+      <wfw:commentRss>https://exemple.fr/article/commentaires.rss</wfw:commentRss>
+    </item>
+  </channel>
+</rss>
+"""
+
+
+def test_payload_sans_images_ni_credits_ni_commentaires():
+    article = parse_feed(FEED_AVEC_MEDIAS, LE_MONDE, RECUPERE_LE).articles[0]
+    brut = json.dumps(article, ensure_ascii=False)
+
+    assert "img.exemple.fr" not in brut  # aucune adresse d'image, ni media:, ni enclosure
+    assert "Photographe" not in brut  # le crédit photo est un nom de personne (RGPD)
+    assert "commentaires" not in brut
+    assert not {"comments", "slash_comments", "wfw_commentrss"} & set(article["payload"])
+    # le lien vers l'article, lui, reste
+    assert article["payload"]["links"] == [
+        {"rel": "alternate", "type": "text/html", "href": "https://exemple.fr/article"}
+    ]
+
+
+def test_filtrer_payload_sur_un_payload_deja_ecrit():
+    # sert à nettoyer les fichiers écrits avant la correction
+    ancien = {
+        "title": "Un titre",
+        "media_content": [{"url": "https://img/x.jpg"}],
+        "media_credit": [{"content": "Jean Photographe"}],
+        "credit": "Jean Photographe",
+        "links": [
+            {"rel": "alternate", "href": "https://exemple.fr/a"},
+            {"rel": "enclosure", "type": "image/jpeg", "href": "https://img/une.jpg"},
+        ],
+    }
+    assert filtrer_payload(ancien) == {
+        "title": "Un titre",
+        "links": [{"rel": "alternate", "href": "https://exemple.fr/a"}],
+    }
