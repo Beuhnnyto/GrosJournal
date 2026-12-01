@@ -18,6 +18,10 @@ class Settings:
     regles_path: Path = Path("regles.toml")
     rapports_dir: Path = Path("rapports")
     discord_webhook_url: str | None = None  # secret : dans .env, jamais dans le dépôt
+    # TD 5
+    clustering_path: Path = Path("config/clustering.yaml")
+    mlflow_tracking_uri: str | None = None  # sans serveur MLflow, pas de thèmes (non tracés)
+    git_commit: str = "inconnu"  # commit de l'image, posé au build (tag des runs)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -32,4 +36,7 @@ class Settings:
             regles_path=Path(os.environ.get("REGLES_PATH", "regles.toml")),
             rapports_dir=Path(os.environ.get("RAPPORTS_DIR", "rapports")),
             discord_webhook_url=os.environ.get("DISCORD_WEBHOOK_URL") or None,
+            clustering_path=Path(os.environ.get("CLUSTERING_PATH", "config/clustering.yaml")),
+            mlflow_tracking_uri=os.environ.get("MLFLOW_TRACKING_URI") or None,
+            git_commit=os.environ.get("GIT_COMMIT") or "inconnu",
         )
