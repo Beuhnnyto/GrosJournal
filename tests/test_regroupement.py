@@ -15,7 +15,7 @@ CONFIG = charger_config(CHEMIN_CONFIG)
 MAINTENANT = datetime(2026, 12, 1, 6, 5, tzinfo=UTC)  # 7 h 05 à Paris
 
 
-def _lancer(articles, cache, encodeur):
+def _lancer(articles, cache, encodeur, **options):
     return executer_run(
         articles,
         cache,
@@ -25,6 +25,7 @@ def _lancer(articles, cache, encodeur):
         declencheur="test",
         config_path=CHEMIN_CONFIG,
         git_commit="abc1234",
+        **options,
     )
 
 
@@ -148,3 +149,35 @@ def test_mlflow_injoignable(mlflow_local, monkeypatch):
 
     # rien n'a été calculé : on sait que le traçage est impossible AVANT de travailler
     assert encodeur.textes_recus == []
+
+
+def test_executer_run_tag_version(mlflow_local):
+    articles, _ = trois_nuages()
+
+    run = _lancer(articles, CacheMemoire(), EncodeurSynthetique(), version=3)
+
+    assert mlflow_local.get_run(run.run_id).data.tags["version"] == "3"
+
+
+def test_markdown_verdict(mlflow_local):
+    from dataclasses import replace
+
+    from gazette.evaluation import Verdict
+    from gazette.flows import markdown_themes
+
+    articles, _ = trois_nuages()
+    run = _lancer(articles, CacheMemoire(), EncodeurSynthetique())
+
+    revue = replace(
+        run, version=2, verdict=Verdict("revue", ("alerte : part_bruit 0.30 > 0.25",), ())
+    )
+    texte = markdown_themes(revue, "http://x")
+    assert "verdict : **revue**, version 2" in texte
+    assert "- alerte : part_bruit 0.30 > 0.25" in texte
+    assert "| thème |" in texte
+
+    recale = replace(run, version=2, verdict=Verdict("recale", ("nb_themes 3 < 5",), ()))
+    texte = markdown_themes(recale, "http://x")
+    assert "recalé : thèmes d'hier conservés" in texte
+    assert "- nb_themes 3 < 5" in texte
+    assert "| thème |" not in texte

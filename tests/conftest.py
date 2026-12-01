@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 from serveur import ServeurTest, demarrer
@@ -34,3 +36,32 @@ def mlflow_local(tmp_path, monkeypatch):
     if mlflow.active_run():
         mlflow.end_run()
     mlflow.set_tracking_uri(None)
+
+
+def garde_base_de_test(url: str) -> None:
+    """Refuse toute base dont le nom ne finit pas par _test : la fixture `pg` efface tout."""
+    nom = urlparse(url).path.lstrip("/")
+    if not nom.endswith("_test"):
+        pytest.fail(f"refus : {nom!r} n'est pas une base de test (le nom doit finir par _test)")
+
+
+@pytest.fixture
+def pg():
+    """Un vrai PostgreSQL, vide et migré, pour les tests du SQL (TD 6).
+
+    TEST_DATABASE_URL absente : test ignoré (la CI la fournit avec un service postgres).
+    """
+    import psycopg
+
+    from gazette.db import migrer
+
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("TEST_DATABASE_URL absente : pas de PostgreSQL de test")
+    garde_base_de_test(url)
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA public CASCADE")
+        conn.execute("CREATE SCHEMA public")
+    migrer(url)
+    with psycopg.connect(url) as conn:
+        yield conn

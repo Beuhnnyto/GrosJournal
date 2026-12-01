@@ -3,10 +3,20 @@
 Chaque matin, une « édition » qui répond à une question : **de quoi parlent les rédactions
 françaises aujourd'hui ?** Voir la [note de cadrage](docs/cadrage.md).
 
-État actuel (TD 3) : collecte des flux RSS de `sources.csv` **toutes les 30 min**, orchestrée par
-**Prefect**. Les articles bruts sont des fichiers JSON (un par article, zéro doublon) ; la table
-`sources` de **PostgreSQL** suit, pour chaque flux, la dernière réussite et les échecs. Une source
-qui échoue 3 fois de suite est mise en sommeil. Champs décrits dans [docs/donnees.md](docs/donnees.md).
+État actuel (TD 6) : toutes les 30 min, **Prefect** collecte les flux RSS de `sources.csv`, trie
+les articles (règles d'exclusion, doublons), vérifie la qualité et écrit un rapport. Chaque jour
+après 7 h, il regroupe les articles des dernières 24 h en **thèmes** (BERTopic), trace le run dans
+**MLflow**, le juge avec des seuils et n'écrit ses thèmes en base que s'il n'est pas recalé. Un
+registre dit quelle version des réglages est en service ; on y revient en arrière d'une commande.
+
+| Étape | TD | Où lire |
+|---|---|---|
+| Collecte, articles bruts sans doublon, sources mises en sommeil | 3 | [docs/donnees.md](docs/donnees.md) |
+| Nettoyage, règles d'exclusion, contrôles, rapport de qualité | 4 | [docs/qualite.md](docs/qualite.md) |
+| Thèmes du jour, runs tracés | 5 | [docs/mlops.md](docs/mlops.md) § 1 à 8 |
+| Évaluation, registre, promotion par la CI, retour arrière | 6 | [docs/mlops.md](docs/mlops.md) § 9 à 13, [docs/fiche-modele.md](docs/fiche-modele.md) |
+
+Pas encore là : l'édition publiée à 7 h (TD 7) et la supervision (TD 8).
 
 ## Lancer (seul Docker est requis)
 
@@ -15,13 +25,15 @@ git clone https://github.com/Beuhnnyto/GrosJournal.git && cd GrosJournal
 bin/dev
 ```
 
-`bin/dev` démarre trois conteneurs (`docker-compose.yml`) :
+`bin/dev` crée `data/` et `rapports/` (inscriptibles par le worker, qui ne tourne pas en root),
+puis démarre quatre conteneurs (`docker-compose.yml`) :
 
-| Service    | Rôle                                                                      |
-|------------|---------------------------------------------------------------------------|
-| `postgres` | bases `gazette` (table `sources`) et `prefect` (historique des runs)      |
-| `prefect`  | serveur Prefect, UI sur <http://localhost:4200>                           |
-| `worker`   | migre la base, puis sert le flow `ingest-feeds` toutes les 30 min         |
+| Service    | Rôle                                                                              |
+|------------|-----------------------------------------------------------------------------------|
+| `postgres` | bases `gazette` (sources, articles, thèmes, registre) et `prefect` (runs)         |
+| `prefect`  | serveur Prefect, UI sur <http://localhost:4200>                                   |
+| `mlflow`   | suivi des runs de regroupement et registre des modèles, <http://127.0.0.1:5000>   |
+| `worker`   | migre la base, puis sert le flow `ingest-feeds` toutes les 30 min (et les thèmes) |
 
 Lancer une collecte tout de suite :
 
@@ -78,14 +90,36 @@ et trace le run dans MLflow : http://127.0.0.1:5000, expérience `gazette-themes
 BERTopic y devient une version de `gazette-themes-bertopic` (registre, alias `en-base` = celle des
 thèmes en base). Les réglages sont dans
 `config/clustering.yaml` ; le fonctionnement, les paramètres et où lire les runs, dans
-[docs/mlops.md](docs/mlops.md).
+[docs/mlops.md](docs/mlops.md). Les faits divers sont écartés des thèmes et rangés par commune
+et département : [docs/faits_divers.md](docs/faits_divers.md).
 
 ```bash
 docker compose exec worker gazette themes      # les thèmes du jour et le run qui les a produits
 docker compose exec worker gazette regrouper   # forcer un run maintenant (flow Prefect)
+docker compose exec worker gazette faits-divers --commune Toulouse   # ou --departement 31
 ```
 
 Le premier run télécharge le modèle de vecteurs (environ 470 Mo, gardé dans le volume `modeles`).
+
+### Évaluation et versions du modèle (TD 6)
+
+Chaque run reçoit un verdict (`accepte`, `revue`, `recale`) d'après les seuils de
+`config/evaluation.yaml` ; un run recalé n'écrit pas ses thèmes. Le pipeline lit ses réglages dans
+le registre (table `versions_modele`) : une nouvelle version de `config/clustering.yaml` passe par
+une PR, la CI la juge sur un instantané de vecteurs, et le merge la met en service. Détails :
+[docs/mlops.md](docs/mlops.md) § 9 à 13 ; fiche : [docs/fiche-modele.md](docs/fiche-modele.md).
+
+```bash
+docker compose exec worker gazette versions                      # version en service et historique
+docker compose exec worker gazette retour-arriere --raison "…"   # remettre la version précédente
+docker compose exec worker gazette promouvoir 2 --raison "…"     # mettre une version précise en service
+docker compose exec -it worker gazette relire                    # relire 10 articles du run du jour
+docker compose exec worker gazette instantane                    # exporter les vecteurs d'hier (pour une PR de réglages)
+uv run gazette evaluer                                           # juger config/clustering.yaml sur l'instantané (comme la CI)
+```
+
+Sur le serveur, `CONFIG_DEPUIS=github:Beuhnnyto/GrosJournal@main` dans `.env` fait lire les
+réglages sur `main` (vide = le fichier local).
 
 Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
 appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
@@ -106,8 +140,16 @@ Le serveur Prefect n'a pas d'authentification : on ne l'expose pas sur Internet.
 bin/test
 ```
 
-Lance dans un conteneur les mêmes vérifications que la CI : `ruff check`, `ruff format --check`
-et `pytest`. Si `uv` est installé : `uv sync` puis `uv run pytest`.
+Lance dans un conteneur `ruff check`, `ruff format --check` et `pytest`. Si `uv` est installé :
+`uv sync` puis `uv run pytest`.
+
+Deux vérifications de la CI n'y sont pas :
+
+- les tests qui ont besoin de PostgreSQL (registre, retour arrière…) sont **ignorés** sans
+  `TEST_DATABASE_URL`. Pour les lancer, avec une base jetable dont le nom finit par `_test` :
+  `TEST_DATABASE_URL=postgresql://gazette:gazette@localhost:5432/gazette_test uv run pytest` ;
+- le job `evaluer` : `uv run gazette evaluer` (juge `config/clustering.yaml` sur
+  `evaluation/instantane.npz`).
 
 ## Arborescence
 
@@ -120,20 +162,25 @@ src/gazette/   sources.py (lecture de sources.csv) · fetch.py (téléchargement
                qualite.py (tri d'un passage, purge) · controles.py · alerte.py (Discord)
                rapport.py (rapport de qualité)
                clustering.py (réglages) · vecteurs.py (vecteurs, cache) · themes.py (BERTopic)
-               suivi.py (MLflow) · modele_themes.py (registre) · regroupement.py (un run)
+               suivi.py (MLflow) · modele_themes.py (registre MLflow) · regroupement.py (un run)
+               evaluation.py (seuils, verdict) · registre.py (versions, promotion, retour arrière)
+               instantane.py (vecteurs pour la CI) · relecture.py (relecture humaine)
                migrations/ (Alembic) · flows.py (flow Prefect) · cli.py (commande `gazette`)
 tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés ;
                tests/serveur.py = serveur HTTP local (tests « source en panne », « deux passages »)
 regles.toml    règles d'exclusion et seuils des contrôles (monté dans le worker)
 config/        clustering.yaml : réglages du regroupement en thèmes (monté dans le worker)
+               evaluation.yaml : seuils du verdict de chaque run (TD 6)
+evaluation/    instantane.npz : vecteurs d'une journée, sans texte, pour le job CI `evaluer`
 infra/         init Postgres
-docs/          cadrage, CI/CD, données, qualité, MLOps
+docs/          cadrage, CI/CD, données, qualité, MLOps, fiche modèle
 bin/           dev, test
 ```
 
 Ajouter ou couper une source : éditer `sources.csv` (colonne `actif` = `oui`/`non`, l'URL est la
 première URL de la colonne `acces`). Le fichier est monté dans le worker : pas besoin de
-reconstruire l'image. Voir [docs/sources.md](docs/sources.md).
+reconstruire l'image. Les conditions et vérifications de
+chaque source sont dans les colonnes `conditions` et `notes`.
 
 ## Contribuer
 
