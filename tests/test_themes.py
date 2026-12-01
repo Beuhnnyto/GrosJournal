@@ -66,6 +66,16 @@ def test_assembler_le_bruit():
     assert affectations[2].probabilite == 0.8123
 
 
+def test_accents_retires_pas_supprimes(resultat):
+    # vu le 01/12 sur les vrais titres : « présidentielle » devenait « prsidentielle » (BERTopic
+    # en mode anglais supprime tout caractère non ASCII avant le nommage)
+    _, _, r = resultat
+    vocabulaire = {_sans_accents(m) for voc in VOCABULAIRES for m in voc}
+    mots = {m for t in r.themes for cle in t.mots_cles for m in cle.split()}
+    assert "deputes" in mots  # « députés » : l'accent est retiré, la lettre reste
+    assert mots <= vocabulaire, mots - vocabulaire
+
+
 def test_noms_sans_accents(resultat):
     _, _, r = resultat
     tous = " ".join(" ".join(t.mots_cles) for t in r.themes)
