@@ -3,12 +3,13 @@
 import argparse
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import httpx
 import psycopg
 
 from gazette.alerte import envoyer_discord, raison_echec
+from gazette.clustering import charger_config
 from gazette.collect import SEUIL_SOMMEIL
 from gazette.config import Settings
 from gazette.db import (
@@ -17,6 +18,7 @@ from gazette.db import (
     migrer,
     reveiller,
     tableau_sources,
+    themes_du_jour,
     vider_tri,
 )
 from gazette.qualite import trier_lot
@@ -74,6 +76,43 @@ def _tracer(settings: Settings, article_id: str) -> None:
     print(json.dumps(json.loads(brut.read_text(encoding="utf-8")), ensure_ascii=False, indent=2))
 
 
+def _regrouper(settings: Settings) -> None:
+    """Un run tout de suite, sans condition d'heure : pour tester ou rattraper un jour manqué."""
+    from gazette.regroupement import lien_run, regrouper_depuis_base  # long à charger
+
+    config = charger_config(settings.clustering_path)
+    migrer(settings.database_url)
+    try:
+        run, nb = regrouper_depuis_base(settings, config, datetime.now(UTC), "manuel")
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+    if run is None:
+        sys.exit(f"pas assez d'articles : {nb} (minimum {config.min_articles})")
+    m = run.metriques
+    print(
+        f"{int(m['nb_themes'])} thèmes sur {int(m['nb_articles'])} articles, "
+        f"{m['part_bruit']:.0%} de bruit, {int(m['vecteurs_calcules'])} vecteur(s) calculé(s), "
+        f"{m['duree_s']} s"
+    )
+    print(f"run {run.run_id} : {lien_run(settings.mlflow_tracking_uri, run.run_id)}")
+    _afficher_themes(settings, run.jour)
+
+
+def _afficher_themes(settings: Settings, jour: date | None) -> None:
+    """Les thèmes du jour (le dernier run de ce jour) et le run qui les a produits."""
+    with psycopg.connect(settings.database_url) as conn:
+        resultat = themes_du_jour(conn, jour)
+    if resultat is None:
+        sys.exit("aucun regroupement en base" + (f" pour le {jour:%d/%m/%Y}" if jour else ""))
+    run, themes = resultat
+    print(
+        f"run {run['run_id']} — {run['jour']:%d/%m/%Y} — {run['nb_articles']} articles, "
+        f"{run['part_bruit']:.0%} de bruit"
+    )
+    for t in themes:
+        print(f"{t['taille']:>4}  {t['nom']:<40} {', '.join(t['mots_cles'][:5])}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="gazette")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -94,6 +133,11 @@ def main() -> None:
     tracer = sub.add_parser("tracer", help="d'où vient un article : sa décision et son brut")
     tracer.add_argument("id", help="id de l'article (64 caractères hexadécimaux)")
     sub.add_parser("alerte-test", help="envoyer un message de test sur le webhook Discord")
+    sub.add_parser(
+        "regrouper", help="regrouper les articles des dernières 24 h en thèmes, maintenant"
+    )
+    themes = sub.add_parser("themes", help="les thèmes du jour et le run qui les a produits")
+    themes.add_argument("jour", nargs="?", type=date.fromisoformat, help="AAAA-MM-JJ")
     args = parser.parse_args()
     settings = Settings.from_env()
 
@@ -135,6 +179,10 @@ def main() -> None:
         except httpx.HTTPError as exc:
             sys.exit(f"alerte non envoyée : {raison_echec(exc)}")
         print("message de test envoyé sur Discord")
+    elif args.command == "regrouper":
+        _regrouper(settings)
+    elif args.command == "themes":
+        _afficher_themes(settings, args.jour)
 
 
 if __name__ == "__main__":
