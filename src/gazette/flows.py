@@ -28,7 +28,7 @@ from gazette.modele_themes import NOM_MODELE
 from gazette.qualite import purger, trier_lot
 from gazette.rapport import calculer_stats, construire_rapport, ecrire_rapport, jour_paris
 from gazette.regles import ConfigQualite, charger_regles
-from gazette.regroupement import lien_run, regrouper_depuis_base
+from gazette.regroupement import RegroupementEnCours, lien_run, regrouper_depuis_base
 from gazette.sources import load_sources
 from gazette.themes import RunTermine, doit_regrouper
 
@@ -156,6 +156,18 @@ def calculer_themes(settings: Settings, passage: datetime, declencheur: str) -> 
             f"thèmes : pas assez d'articles sur {config.fenetre_heures} h "
             f"({nb}, minimum {config.min_articles}) ; pas de run"
         )
+<<<<<<< HEAD
+=======
+        create_markdown_artifact(
+            key="themes-du-jour", markdown=markdown_themes(run, lien), description=lien
+        )
+        return run.run_id
+    except RegroupementEnCours as exc:
+        logger.info(f"thèmes : {exc}")
+        return None
+    except Exception:
+        logger.exception("thèmes non calculés ; nouvel essai au passage suivant")
+>>>>>>> 0923a39779fc000b2083f9c68d90d8a0083d41c4
         return None
     m = run.metriques
     logger.info(

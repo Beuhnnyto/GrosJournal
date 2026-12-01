@@ -50,7 +50,12 @@ def _doublon(
 
     def proches(fenetre_heures: float) -> list[Garde]:
         fenetre = timedelta(hours=fenetre_heures)
-        return [g for g in gardes if abs(g.publie_le - article.publie_le) <= fenetre]
+        # un article n'est jamais le doublon de lui-même (cas de deux passages simultanés)
+        return [
+            g
+            for g in gardes
+            if g.id != article.id and abs(g.publie_le - article.publie_le) <= fenetre
+        ]
 
     if article.mots:
         for g in proches(exact["fenetre_heures"]):

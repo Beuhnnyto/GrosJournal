@@ -98,6 +98,9 @@ def regrouper(
     ordre = sorted(articles, key=lambda a: a.id)  # à entrée égale, ordre égal
     modele = BERTopic(
         embedding_model=None,  # les vecteurs sont fournis (et mis en cache) par vecteurs.py
+        # « english » (le défaut) supprimerait tout caractère non ASCII avant le nommage :
+        # « présidentielle » deviendrait « prsidentielle ». Les accents sont retirés plus loin.
+        language="multilingual",
         # n_jobs=1 : de toute façon imposé par UMAP dès qu'il y a une graine
         umap_model=UMAP(**config.umap, n_jobs=1),
         hdbscan_model=HDBSCAN(**config.hdbscan, metric="euclidean", prediction_data=True),
