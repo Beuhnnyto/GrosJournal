@@ -1,13 +1,14 @@
-"""SQL du projet : migrations (Alembic), table `sources`, et tables du tri (TD 4).
+"""SQL du projet : migrations (Alembic), table `sources`, tables du tri (TD 4) et des thèmes (TD 5).
 
 Les contrôles et le rapport gardent leurs requêtes de lecture près d'eux (controles.py,
 rapport.py).
 """
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
+import numpy as np
 import psycopg
 from alembic import command
 from alembic.config import Config
@@ -16,7 +17,9 @@ from psycopg.rows import dict_row
 from gazette.collect import EtatSource
 from gazette.normalisation import mots_titre
 from gazette.sources import Source
+from gazette.themes import ArticleFenetre, RunTermine
 from gazette.tri import Decision, Garde
+from gazette.vecteurs import texte_article
 
 
 def url_sqlalchemy(database_url: str) -> str:
@@ -208,3 +211,101 @@ def chercher_article(conn: psycopg.Connection, article_id: str) -> dict[str, Any
             if ligne:
                 return {"table": table, **ligne}
     return None
+
+
+# --- TD 5 : vecteurs et thèmes -----------------------------------------------------------------
+
+
+class CacheBase:
+    """Le cache des vecteurs dans la table `embeddings` (même contrat que vecteurs.CacheMemoire)."""
+
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self.conn = conn
+
+    def lire(self, ids: list[str], modele: str) -> dict[str, np.ndarray]:
+        cur = self.conn.execute(
+            "SELECT article_id, vecteur FROM embeddings WHERE modele = %s AND article_id = ANY(%s)",
+            (modele, ids),
+        )
+        return {i: np.asarray(v, dtype=np.float32) for i, v in cur.fetchall()}
+
+    def ecrire(self, vecteurs: dict[str, np.ndarray], modele: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO embeddings (article_id, modele, vecteur) VALUES (%s, %s, %s)"
+                " ON CONFLICT DO NOTHING",
+                [(i, modele, [float(x) for x in v]) for i, v in vecteurs.items()],
+            )
+        self.conn.commit()
+
+
+def articles_fenetre(
+    conn: psycopg.Connection, debut: datetime, fin: datetime
+) -> list[ArticleFenetre]:
+    """Les articles propres publiés dans [debut, fin[, triés par id."""
+    cur = conn.execute(
+        "SELECT id, source, titre, extrait FROM articles_propres"
+        " WHERE publie_le >= %s AND publie_le < %s ORDER BY id",
+        (debut, fin),
+    )
+    return [ArticleFenetre(i, s, t, texte_article(t, e)) for i, s, t, e in cur.fetchall()]
+
+
+def jour_dernier_regroupement(conn: psycopg.Connection) -> date | None:
+    return conn.execute("SELECT max(jour) FROM regroupements").fetchone()[0]
+
+
+def enregistrer_regroupement(conn: psycopg.Connection, run: RunTermine) -> None:
+    """Le run, ses thèmes et ses affectations, en une seule transaction."""
+    r, m = run.regroupement, run.metriques
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO regroupements (run_id, jour, fenetre_debut, fenetre_fin, nb_articles,"
+            " hash_entree, nb_themes, part_bruit) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                run.run_id,
+                run.jour,
+                run.fenetre_debut,
+                run.fenetre_fin,
+                int(m["nb_articles"]),
+                run.hash_entree,
+                int(m["nb_themes"]),
+                m["part_bruit"],
+            ),
+        )
+        ids: dict[int, int] = {}
+        for t in r.themes:
+            cur.execute(
+                "INSERT INTO themes (run_id, numero, nom, mots_cles, taille)"
+                " VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (run.run_id, t.numero, t.nom, list(t.mots_cles), t.taille),
+            )
+            ids[t.numero] = cur.fetchone()[0]
+        cur.executemany(
+            "INSERT INTO articles_themes (run_id, article_id, theme_id, probabilite)"
+            " VALUES (%s, %s, %s, %s)",
+            [(run.run_id, a.article_id, ids.get(a.numero), a.probabilite) for a in r.affectations],
+        )
+
+
+def themes_du_jour(
+    conn: psycopg.Connection, jour: date | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Le dernier run du `jour` (du plus récent si None) et ses thèmes, les plus gros d'abord."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        if jour is None:
+            cur.execute("SELECT * FROM regroupements ORDER BY jour DESC, cree_le DESC LIMIT 1")
+        else:
+            cur.execute(
+                "SELECT * FROM regroupements WHERE jour = %s ORDER BY cree_le DESC LIMIT 1",
+                (jour,),
+            )
+        run = cur.fetchone()
+        if run is None:
+            return None
+        cur.execute(
+            "SELECT numero, nom, mots_cles, taille FROM themes WHERE run_id = %s"
+            " ORDER BY taille DESC, numero",
+            (run["run_id"],),
+        )
+        return run, cur.fetchall()

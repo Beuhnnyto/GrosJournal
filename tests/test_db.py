@@ -48,6 +48,7 @@ def test_migrations_descente():
 
     assert "CREATE TABLE IF NOT EXISTS articles" in sql  # 0002 défaite : la table TD 2 revient
     assert "DROP TABLE articles_propres" in sql  # 0003 défaite
+    assert "DROP TABLE embeddings" in sql  # 0004 défaite
     assert "DROP TABLE sources" in sql
 
 
@@ -59,3 +60,15 @@ def test_migration_0003_montee():
     for colonne in ["recupere_le", "traite_le", "doublon_de", "date_estimee", "chemin_brut"]:
         assert colonne in sql
     assert "UPDATE alembic_version SET version_num='0003'" in sql
+
+
+def test_migration_0004_montee():
+    sql = _sql_hors_ligne(command.upgrade, "head")
+
+    for table in ["embeddings", "regroupements", "themes", "articles_themes"]:
+        assert f"CREATE TABLE {table}" in sql
+    # vecteurs et affectations partent avec leur article (et les thèmes avec leur run)
+    assert sql.count("ON DELETE CASCADE") >= 2
+    assert "mots_cles TEXT[]" in sql
+    assert "vecteur REAL[] NOT NULL" in sql
+    assert "UPDATE alembic_version SET version_num='0004'" in sql
