@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import date, datetime
 from pathlib import Path
 
 from gazette.parse import filtrer_payload
@@ -49,3 +50,37 @@ def nettoyer_payloads(data_dir: Path) -> int:
             _ecrire_atomique(path, {**article, "payload": payload})
             reecrits += 1
     return reecrits
+
+
+def ids_bruts(data_dir: Path) -> dict[str, Path]:
+    """id → chemin de chaque fichier brut, sans les ouvrir (le nom du fichier est l'id)."""
+    return {p.stem: p for p in sorted((data_dir / "articles_bruts").glob("*/*.json"))}
+
+
+def purger_bruts(data_dir: Path, avant: datetime) -> int:
+    """Supprime les fichiers bruts écrits avant `avant` ; renvoie leur nombre.
+
+    On se fie à la date de modification du fichier : il est écrit une seule fois, à la collecte
+    (`nettoyer-brut` peut la rajeunir, ce qui ne fait que retarder sa purge).
+    """
+    limite = avant.timestamp()
+    supprimes = 0
+    for path in ids_bruts(data_dir).values():
+        if path.stat().st_mtime < limite:
+            path.unlink()
+            supprimes += 1
+    return supprimes
+
+
+def purger_journal(data_dir: Path, avant: date) -> int:
+    """Supprime les journaux `collecte-AAAA-MM-JJ.jsonl` des jours antérieurs à `avant`."""
+    supprimes = 0
+    for path in (data_dir / "journal").glob("collecte-*.jsonl"):
+        try:
+            jour = date.fromisoformat(path.stem.removeprefix("collecte-"))
+        except ValueError:
+            continue  # un fichier qui n'est pas à nous : on n'y touche pas
+        if jour < avant:
+            path.unlink()
+            supprimes += 1
+    return supprimes

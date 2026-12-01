@@ -47,4 +47,15 @@ def test_migrations_descente():
     sql = _sql_hors_ligne(command.downgrade, "head:base")
 
     assert "CREATE TABLE IF NOT EXISTS articles" in sql  # 0002 défaite : la table TD 2 revient
+    assert "DROP TABLE articles_propres" in sql  # 0003 défaite
     assert "DROP TABLE sources" in sql
+
+
+def test_migration_0003_montee():
+    sql = _sql_hors_ligne(command.upgrade, "head")
+
+    for table in ["articles_propres", "rejets", "controles"]:
+        assert f"CREATE TABLE {table}" in sql
+    for colonne in ["recupere_le", "traite_le", "doublon_de", "date_estimee", "chemin_brut"]:
+        assert colonne in sql
+    assert "UPDATE alembic_version SET version_num='0003'" in sql
