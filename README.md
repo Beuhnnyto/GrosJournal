@@ -48,6 +48,28 @@ Le payload ne garde ni le texte intégral, ni les images, ni les commentaires, n
 personnes. Si ces règles changent : `docker compose exec worker gazette nettoyer-brut` les applique
 aux fichiers déjà écrits.
 
+### Le tri et la qualité (TD 4)
+
+Après la collecte, chaque passage :
+
+- **trie** les nouveaux fichiers bruts avec les règles de [`regles.toml`](regles.toml) (publi,
+  programme TV, météo, doublons…) : ce qu'on garde va dans la table `articles_propres`, ce qu'on
+  écarte dans `rejets`, avec la règle et son détail. Chaque règle est expliquée dans
+  [docs/qualite.md](docs/qualite.md) ;
+- **vérifie** six faits sur les vraies données (aucune date future, aucune source vidée par une
+  règle trop gourmande, la collecte amène encore des articles…) et **alerte sur Discord** quand l'un
+  d'eux change d'état ;
+- **écrit le rapport** `rapports/qualite-AAAA-MM-JJ.md` (aussi dans l'onglet Artifacts de Prefect) ;
+- **purge** le brut, le journal et les rejets de plus de 90 jours.
+
+Pour l'alerte : `cp .env.example .env`, mettre l'adresse du webhook Discord dans
+`DISCORD_WEBHOOK_URL` (jamais dans le dépôt), relancer `bin/dev`, puis vérifier avec
+`docker compose exec worker gazette alerte-test`.
+
+Après avoir modifié une règle : le passage suivant l'applique aux nouveaux articles ;
+`docker compose exec worker gazette retrier` l'applique aussi aux articles déjà triés. D'où vient
+un article, et pourquoi a-t-il été gardé ou rejeté : `docker compose exec worker gazette tracer <id>`.
+
 Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
 appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
 Créer une migration : `uv run alembic revision -m "ce qu'elle fait"`.
@@ -77,9 +99,13 @@ src/gazette/   sources.py (lecture de sources.csv) · fetch.py (téléchargement
                parse.py (flux -> articles) · storage.py (fichiers bruts)
                collect.py (un passage pour une source, sommeil) · db.py (table sources)
                journal.py (journal JSON Lines)
+               normalisation.py (nettoyage) · regles.py (règles) · tri.py (doublons)
+               qualite.py (tri d'un passage, purge) · controles.py · alerte.py (Discord)
+               rapport.py (rapport de qualité)
                migrations/ (Alembic) · flows.py (flow Prefect) · cli.py (commande `gazette`)
 tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés ;
                tests/serveur.py = serveur HTTP local (tests « source en panne », « deux passages »)
+regles.toml    règles d'exclusion et seuils des contrôles (monté dans le worker)
 infra/         init Postgres
 docs/          cadrage, CI/CD, données, qualité
 bin/           dev, test

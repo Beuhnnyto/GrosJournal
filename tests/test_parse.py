@@ -3,14 +3,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from gazette.parse import (
-    SUMMARY_MAX_CHARS,
-    article_id,
-    filtrer_payload,
-    html_to_text,
-    parse_feed,
-    truncate,
-)
+from gazette.normalisation import EXTRAIT_MAX
+from gazette.parse import article_id, filtrer_payload, parse_feed
 from gazette.sources import Source
 
 RECUPERE_LE = datetime(2026, 11, 13, 13, 37, tzinfo=UTC)
@@ -53,7 +47,7 @@ def test_parse_ouest_france_fixture(fixtures_dir):
 
     assert len(articles) == 10
     assert all(a["titre"] and a["lien"] and a["publie_le"] for a in articles)
-    assert all(len(a["resume"]) <= SUMMARY_MAX_CHARS for a in articles)
+    assert all(len(a["resume"]) <= EXTRAIT_MAX for a in articles)
     assert len({a["id"] for a in articles}) == len(articles)
     # Ouest-France met le texte dans <content:encoded> : il ne doit pas finir dans le brut
     assert all("content" not in a["payload"] for a in articles)
@@ -126,19 +120,6 @@ def test_rubrique_absente(fixtures_dir):
 def test_parse_garbage_raises():
     with pytest.raises(ValueError, match="Flux illisible"):
         parse_feed(b"<html>Access Denied</html", LE_MONDE, RECUPERE_LE)
-
-
-def test_html_to_text():
-    assert html_to_text("<p>a&nbsp;<i>b</i>\n\nc</p>") == "a b c"
-
-
-def test_truncate_cuts_on_word_boundary():
-    text = "mot " * 100
-    result = truncate(text, 20)
-    assert len(result) <= 20
-    assert result.endswith("…")
-    assert result == "mot mot mot mot…"
-    assert truncate("court", 20) == "court"
 
 
 # Ce que la feuille de route exclut : « pas le texte intégral, pas les images, pas les

@@ -6,6 +6,8 @@ __pycache__/
 .ruff_cache/
 .env
 data/
+# rapports de qualité (TD 4) : produits par l'exploitation, comme data/
+rapports/
 
 # Documents du sujet (ne pas versionner)
 Sujet/

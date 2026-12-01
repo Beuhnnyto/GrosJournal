@@ -1,17 +1,31 @@
 """Point d'entrée `gazette`."""
 
 import argparse
+import json
 import sys
+from datetime import UTC, datetime
 
+import httpx
 import psycopg
 
+from gazette.alerte import envoyer_discord, raison_echec
 from gazette.collect import SEUIL_SOMMEIL
 from gazette.config import Settings
-from gazette.db import format_date, migrer, reveiller, tableau_sources
+from gazette.db import (
+    chercher_article,
+    format_date,
+    migrer,
+    reveiller,
+    tableau_sources,
+    vider_tri,
+)
+from gazette.qualite import trier_lot
+from gazette.regles import charger_regles
 from gazette.sources import Source
 from gazette.storage import nettoyer_payloads
 
 PLANNING = "*/30 * * * *"  # toutes les 30 min (consigne TD 3 : 30 à 60 min)
+MESSAGE_TEST = "✅ Test d'alerte de la gazette : le webhook fonctionne."
 
 
 def _etat(settings: Settings) -> None:
@@ -32,6 +46,34 @@ def _etat(settings: Settings) -> None:
         )
 
 
+def _retrier(settings: Settings) -> None:
+    """Après un changement de regles.toml : les articles déjà triés suivent les nouvelles règles."""
+    config = charger_regles(settings.regles_path)
+    migrer(settings.database_url)
+    with psycopg.connect(settings.database_url) as conn:
+        vider_tri(conn)
+        decisions, erreurs = trier_lot(conn, settings.data_dir, config, datetime.now(UTC))
+    gardes = sum(d.regle is None for d in decisions)
+    print(f"{gardes} gardés, {len(decisions) - gardes} rejetés")
+    for erreur in erreurs:
+        print(erreur, file=sys.stderr)
+
+
+def _tracer(settings: Settings, article_id: str) -> None:
+    """Remonte d'un article (propre ou rejeté) à son fichier brut, donc à l'item reçu."""
+    with psycopg.connect(settings.database_url) as conn:
+        ligne = chercher_article(conn, article_id)
+    if ligne is None:
+        sys.exit(f"Article inconnu : {article_id} (ni dans articles_propres, ni dans rejets)")
+    for cle, valeur in ligne.items():
+        print(f"{cle:<13} {valeur}")
+    brut = settings.data_dir / ligne["chemin_brut"]
+    if not brut.exists():
+        sys.exit(f"\nFichier brut purgé ou absent : {brut} (rétention : 90 jours)")
+    print(f"\n--- {brut}")
+    print(json.dumps(json.loads(brut.read_text(encoding="utf-8")), ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="gazette")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -46,6 +88,12 @@ def main() -> None:
         "nettoyer-brut",
         help="appliquer les règles actuelles du payload (images, crédits…) aux fichiers existants",
     )
+    sub.add_parser(
+        "retrier", help="oublier le tri et retrier tout le brut (après un changement de règle)"
+    )
+    tracer = sub.add_parser("tracer", help="d'où vient un article : sa décision et son brut")
+    tracer.add_argument("id", help="id de l'article (64 caractères hexadécimaux)")
+    sub.add_parser("alerte-test", help="envoyer un message de test sur le webhook Discord")
     args = parser.parse_args()
     settings = Settings.from_env()
 
@@ -75,6 +123,18 @@ def main() -> None:
     elif args.command == "nettoyer-brut":
         n = nettoyer_payloads(settings.data_dir)
         print(f"{n} fichier(s) réécrit(s) dans {settings.data_dir / 'articles_bruts'}")
+    elif args.command == "retrier":
+        _retrier(settings)
+    elif args.command == "tracer":
+        _tracer(settings, args.id)
+    elif args.command == "alerte-test":
+        if not settings.discord_webhook_url:
+            sys.exit("DISCORD_WEBHOOK_URL absent : voir .env.example")
+        try:
+            envoyer_discord(settings.discord_webhook_url, MESSAGE_TEST)
+        except httpx.HTTPError as exc:
+            sys.exit(f"alerte non envoyée : {raison_echec(exc)}")
+        print("message de test envoyé sur Discord")
 
 
 if __name__ == "__main__":

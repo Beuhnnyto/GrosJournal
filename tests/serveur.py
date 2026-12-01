@@ -17,6 +17,7 @@ class ServeurTest:
     # si renseigné : le serveur envoie cet ETag et répond 304 quand on le lui renvoie
     etag: str | None = None
     requetes: list[dict[str, str]] = field(default_factory=list)
+    corps_recus: list[bytes] = field(default_factory=list)  # corps des POST (alerte Discord)
     url: str = ""
 
     def reponse_suivante(self) -> tuple[int, bytes, dict[str, str]]:
@@ -26,6 +27,11 @@ class ServeurTest:
 
 def demarrer(serveur: ServeurTest) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 (nom imposé par http.server)
+            longueur = int(self.headers.get("Content-Length", 0))
+            serveur.corps_recus.append(self.rfile.read(longueur))
+            self.do_GET()  # même réponse qu'un GET
+
         def do_GET(self) -> None:  # noqa: N802 (nom imposé par http.server)
             serveur.requetes.append(dict(self.headers))
             if serveur.etag and self.headers.get("If-None-Match") == serveur.etag:
