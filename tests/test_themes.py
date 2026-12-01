@@ -68,8 +68,13 @@ def test_assembler_le_bruit():
 
 def test_noms_sans_accents(resultat):
     _, _, r = resultat
-    tous = " ".join(" ".join(t.mots_cles) for t in r.themes)
+    mots = {m for t in r.themes for m in t.mots_cles}
+    tous = " ".join(mots)
     assert tous == _sans_accents(tous)
+    # les lettres accentuées sont désaccentuées, pas supprimées (« tempête » → « tempete » et non
+    # « tempte » : c'est ce que fait BERTopic avec language="english", sa valeur par défaut)
+    assert {"tempete", "deputes", "assemblee"} <= mots
+    assert not {"tempte", "dputs", "assemble"} & mots
 
 
 def test_regrouper_reproductible(resultat):

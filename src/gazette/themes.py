@@ -74,6 +74,7 @@ class RunTermine:
     hash_entree: str
     regroupement: Regroupement
     metriques: dict[str, float]
+    version_modele: str  # version de gazette-themes-bertopic au registre MLflow
 
 
 def hash_entree(articles: list[ArticleFenetre]) -> str:
@@ -107,6 +108,10 @@ def regrouper(
             ngram_range=(1, config.ngram_max),
         ),
         top_n_words=config.mots_cles,
+        # "english" (la valeur par défaut) supprime tout caractère non ASCII avant le c-TF-IDF :
+        # « présidentielle » devenait « prsidentielle ». Les vecteurs étant fournis, ce réglage
+        # ne change que ce prétraitement (aucun modèle n'est chargé).
+        language="multilingual",
         calculate_probabilities=False,
     )
     numeros, probas = modele.fit_transform(

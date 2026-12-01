@@ -1,5 +1,8 @@
 """Un run de regroupement, assemblé : vecteurs → BERTopic → métriques → MLflow (TD 5).
 
+Le modèle BERTopic de chaque run devient une version de `gazette-themes-bertopic` au registre
+MLflow (modele_themes.py) ; l'alias `en-base` suit la version dont les thèmes sont en base.
+
 `executer_run` n'a ni Prefect ni base : les tests lui donnent un cache en mémoire et un faux
 encodeur. `regrouper_depuis_base` est la colle commune au flow (flows.py) et à la commande
 `gazette regrouper` : vrais articles, vrai cache (db.CacheBase), vrai modèle.
@@ -16,12 +19,15 @@ import psycopg
 from gazette.clustering import ConfigRegroupement
 from gazette.config import Settings
 from gazette.db import CacheBase, articles_fenetre, enregistrer_regroupement
+from gazette.modele_themes import enregistrer_modele, marquer_en_base
 from gazette.rapport import jour_paris
 from gazette.suivi import EXPERIENCE, journaliser
 from gazette.themes import ArticleFenetre, RunTermine, hash_entree, metriques, regrouper
 from gazette.vecteurs import CacheVecteurs, Encodeur, encodeur_st, vectoriser
 
-LIEN_INTERNE, LIEN_PC = "http://mlflow:5000", "http://localhost:5000"
+LIEN_INTERNE = "http://mlflow:5000"
+# 127.0.0.1 et non localhost : sur macOS, localhost:5000 tombe sur le récepteur AirPlay (403)
+LIEN_PC = "http://127.0.0.1:5000"
 
 
 def executer_run(
@@ -53,28 +59,28 @@ def executer_run(
         run_name=f"themes-{jour.isoformat()}",
         tags={"declencheur": declencheur, "git_commit": git_commit},
     ) as run:
+        # une durée par étape : c'est là qu'on cherche quand un run est lent
+        chrono = Chrono()
         textes = {a.id: a.texte for a in articles}
         vecteurs, calcules = vectoriser(textes, cache, encodeur, config.modele)
+        chrono.etape("vecteurs")
         regroupement = regrouper(articles, vecteurs, config)
+        chrono.etape("regroupement")
         mesures = metriques(regroupement.affectations, vecteurs)
         mesures["vecteurs_calcules"] = calcules
-        mesures["duree_s"] = round(time.perf_counter() - debut_chrono, 1)
         with tempfile.TemporaryDirectory() as dossier:
             # sans le modèle de vecteurs : il est désigné par son nom et sa révision
             regroupement.modele.save(
                 dossier, serialization="safetensors", save_ctfidf=True, save_embedding_model=False
             )
-            journaliser(
-                regroupement,
-                articles,
-                config,
-                config_path,
-                mesures,
-                debut,
-                maintenant,
-                hash_,
-                Path(dossier),
+            version_modele = enregistrer_modele(
+                Path(dossier), config.modele_nom, config.modele_revision
             )
+        chrono.etape("registre")
+        journaliser(regroupement, articles, config, config_path, mesures, debut, maintenant, hash_)
+        chrono.etape("suivi")
+        mlflow.log_metrics(chrono.durees(debut_chrono))
+        mlflow.set_tag("version_modele", version_modele)
     return RunTermine(
         run_id=run.info.run_id,
         jour=jour,
@@ -82,8 +88,25 @@ def executer_run(
         fenetre_fin=maintenant,
         hash_entree=hash_,
         regroupement=regroupement,
-        metriques=mesures,
+        metriques={**mesures, **chrono.durees(debut_chrono)},
+        version_modele=version_modele,
     )
+
+
+class Chrono:
+    """Durée de chaque étape d'un run, en secondes (métriques duree_<etape>_s et duree_s)."""
+
+    def __init__(self) -> None:
+        self._dernier = time.perf_counter()
+        self._durees: dict[str, float] = {}
+
+    def etape(self, nom: str) -> None:
+        maintenant = time.perf_counter()
+        self._durees[f"duree_{nom}_s"] = round(maintenant - self._dernier, 2)
+        self._dernier = maintenant
+
+    def durees(self, debut: float) -> dict[str, float]:
+        return {**self._durees, "duree_s": round(time.perf_counter() - debut, 1)}
 
 
 def regrouper_depuis_base(
@@ -116,6 +139,7 @@ def regrouper_depuis_base(
         )
         # écrit APRÈS la fin du run MLflow : pas de thèmes en base sans run tracé
         enregistrer_regroupement(conn, run)
+    marquer_en_base(run.version_modele)
     return run, len(articles)
 
 

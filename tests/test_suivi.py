@@ -42,10 +42,7 @@ def test_parametres():
     assert p["version.bertopic"].startswith("0.17")
 
 
-def test_journaliser(mlflow_local, tmp_path):
-    dossier_modele = tmp_path / "modele"
-    dossier_modele.mkdir()
-    (dossier_modele / "topics.json").write_text("{}", encoding="utf-8")
+def test_journaliser(mlflow_local):
     mlflow_local.set_experiment(EXPERIENCE)
 
     with mlflow_local.start_run() as run:
@@ -58,7 +55,6 @@ def test_journaliser(mlflow_local, tmp_path):
             DEBUT,
             FIN,
             "h" * 64,
-            dossier_modele,
         )
 
     lu = mlflow_local.get_run(run.info.run_id)
@@ -68,7 +64,7 @@ def test_journaliser(mlflow_local, tmp_path):
     assert "source.Le Monde" in lu.data.params
     assert lu.data.metrics["nb_themes"] == 2
     artefacts = {a.path for a in mlflow_local.MlflowClient().list_artifacts(run.info.run_id)}
-    assert artefacts == {"themes.json", "affectations.csv", "clustering.yaml", "modele"}
+    assert artefacts == {"themes.json", "affectations.csv", "clustering.yaml"}
 
 
 def test_affectations_csv():

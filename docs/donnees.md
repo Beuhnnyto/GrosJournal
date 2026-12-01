@@ -160,7 +160,7 @@ Ce que la gazette promet à ceux qui utilisent ses données (le TD 5, l'édition
 Les tables des thèmes (TD 5) sont décrites aux § 10 à 13.
 
 **Schéma.** `articles_propres`, `rejets` et `controles` comme décrits aux § 5 à 7, et les tables
-des thèmes aux § 10 à 13, versionnés par Alembic (`0004`). Un changement de schéma passe par une nouvelle migration, jamais par une
+des thèmes aux § 10 à 13, versionnés par Alembic (`0005`). Un changement de schéma passe par une nouvelle migration, jamais par une
 modification à la main.
 
 **Fraîcheur.** Un article publié dans un flux est dans `articles_propres` au plus tard **30 min**
@@ -232,6 +232,7 @@ Un run de regroupement par ligne, avec le même identifiant que dans MLflow.
 | `nb_articles` | `integer` | taille de l'entrée |
 | `hash_entree` | `text` | sha256 des articles (triés par id) : deux runs de même hash ont vu les mêmes données |
 | `nb_themes`, `part_bruit` | `integer`, `real` | les deux métriques les plus regardées (les autres sont dans MLflow) |
+| `version_modele` | `text`, NULL possible | version de `gazette-themes-bertopic` au registre MLflow (migration `0005`) |
 | `cree_le` | `timestamptz` | quand le run a été enregistré |
 
 **Les thèmes du jour** = ceux du run le plus récent de ce `jour`.

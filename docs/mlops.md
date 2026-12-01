@@ -67,10 +67,13 @@ d'entraînement du modèle de vecteurs.
 
 ## 3. Quand le run a lieu
 
-Le run est lancé **par le pipeline**, jamais à la main en temps normal : la tâche
-`regrouper-du-jour` du flow `ingest-feeds` vient après le tri et la purge (TD 4). Elle ne fait
-quelque chose qu'au **premier passage après 7 h (heure de Paris)** s'il n'y a pas encore de run
-du jour.
+Le run est lancé **par le pipeline**, jamais à la main en temps normal. Tout run passe par le
+flow Prefect **`regrouper-themes`** (tâche `calculer-themes`) :
+
+- le flow `ingest-feeds` l'appelle en sous-flow, après le tri et la purge (TD 4), au **premier
+  passage après 7 h (heure de Paris)** s'il n'y a pas encore de run du jour ;
+- `gazette regrouper` et le bouton *Run* du déploiement `regrouper-themes/a-la-demande` dans l'UI
+  Prefect le lancent tout de suite (`declencheur=manuel`).
 
 | Situation | Ce qui se passe |
 |---|---|
@@ -85,7 +88,7 @@ base sans run tracé.
 
 ## 4. Où lire les runs
 
-**L'interface MLflow** : http://localhost:5000, expérience **`gazette-themes`**, un run par jour
+**L'interface MLflow** : http://127.0.0.1:5000, expérience **`gazette-themes`**, un run par jour
 nommé `themes-AAAA-MM-JJ`. Chaque run contient :
 
 | Onglet MLflow | Contenu |
@@ -93,15 +96,17 @@ nommé `themes-AAAA-MM-JJ`. Chaque run contient :
 | Parameters : données | `fenetre_debut`, `fenetre_fin`, `nb_articles`, `hash_entree`, `source.<nom>` (articles par source) |
 | Parameters : modèle | `modele_nom`, `modele_revision`, `version.bertopic`, `version.sentence_transformers`, `version.umap_learn`, `version.hdbscan`, `version.scikit_learn` |
 | Parameters : réglages | tout `clustering.yaml` (`umap.n_neighbors`…) et son empreinte `config_empreinte` (sha256) |
-| Metrics | `nb_articles`, `nb_themes`, `taille_mediane`, `part_bruit`, `silhouette`, `vecteurs_calcules`, `duree_s` |
-| Artifacts | `themes.json` (noms, mots-clés, tailles), `affectations.csv` (chaque article et son thème, ou `bruit`), `clustering.yaml` tel qu'utilisé, `modele/` (BERTopic sauvegardé) |
-| Tags | `declencheur` (`pipeline` ou `manuel`), `git_commit` (commit de l'image) |
+| Metrics | `nb_articles`, `nb_themes`, `taille_mediane`, `part_bruit`, `silhouette`, `vecteurs_calcules` |
+| Metrics : durées | `duree_s` (total) et une par étape : `duree_vecteurs_s`, `duree_regroupement_s`, `duree_registre_s`, `duree_suivi_s` — à regarder en premier quand un run est lent |
+| Artifacts | `themes.json` (noms, mots-clés, tailles), `affectations.csv` (chaque article et son thème, ou `bruit`), `clustering.yaml` tel qu'utilisé |
+| Logged models | `modele` : le BERTopic du run, version du registre (§ 6) |
+| Tags | `declencheur` (`pipeline` ou `manuel`), `git_commit` (commit de l'image), `version_modele` |
 
 La **silhouette** va de -1 à 1 : plus elle est haute, mieux les thèmes sont séparés. Elle est
 calculée sur les vecteurs d'origine (sans le bruit), donc elle ne dépend pas des réglages d'UMAP,
 ce qui permettra de comparer des réglages au TD 6. Elle est absente s'il y a moins de 2 thèmes.
 
-**En base** : `regroupements` (un run par ligne, `run_id` = identifiant MLflow), `themes`,
+**En base** : `regroupements` (un run par ligne, `run_id` = identifiant MLflow, `version_modele`), `themes`,
 `articles_themes` (voir [`donnees.md`](donnees.md), § 10 à 13).
 
 **En ligne de commande** :
@@ -109,11 +114,12 @@ ce qui permettra de comparer des réglages au TD 6. Elle est absente s'il y a mo
 ```bash
 docker compose exec worker gazette themes             # les thèmes du jour et leur run
 docker compose exec worker gazette themes 2026-12-01  # ceux d'un autre jour
-docker compose exec worker gazette regrouper          # forcer un run maintenant
+docker compose exec worker gazette regrouper          # forcer un run maintenant (flow Prefect)
 ```
 
-**Dans Prefect** : l'onglet Artifacts montre `themes-du-jour` (tableau des thèmes et lien vers le
-run MLflow).
+**Dans Prefect** (http://localhost:4200) : les runs du flow `regrouper-themes` (journal avec la
+durée de chaque étape), et l'onglet Artifacts montre `themes-du-jour` (tableau des thèmes, lien
+vers le run MLflow, version du modèle).
 
 ## 5. Refaire un run à l'identique
 
@@ -128,19 +134,78 @@ Les articles entrent toujours dans le même ordre (triés par id) et la graine d
 le reste du calcul est déterministe. Le test `test_regrouper_reproductible` le vérifie à chaque
 commit.
 
-**Pourquoi pas de registre de modèles MLflow.** Le registre n'accepte que des « modèles MLflow »
-au sens strict (avec une saveur MLflow qui sait les recharger). Un dossier BERTopic est refusé
-(essai fait le 01/12/2026 avec MLflow 3.18). La version du modèle est donc portée par le run
-lui-même : l'artefact `modele/`, `modele_revision` et `config_empreinte`. Le modèle BERTopic
-sauvegardé garde les mots-clés, la matrice c-TF-IDF et les vecteurs moyens des thèmes : il sert à
-**relire et comparer** les thèmes, pas à classer de nouveaux articles (UMAP et HDBSCAN ne sont pas
-sauvegardés dans ce format).
+## 6. Versions du modèle : le registre MLflow
 
-## 6. Les thèmes du jour et le run qui les a produits
+Chaque run enregistre son modèle BERTopic comme une **nouvelle version** de
+**`gazette-themes-bertopic`** dans le registre de modèles MLflow (onglet *Models* de
+http://127.0.0.1:5000). Le registre n'accepte que des modèles qu'il sait recharger : le dossier
+BERTopic est donc emballé dans un modèle `pyfunc` (`src/gazette/modele_themes.py`), dont
+`predict(textes)` rend le thème de chaque texte.
 
-*Rempli après le premier vrai run (voir la fin du TD 5).*
+| Où | Ce qu'on y lit |
+|---|---|
+| version *N* du modèle | le run qui l'a produite (`run_id`), donc ses données, réglages et métriques |
+| alias **`en-base`** | la version dont les thèmes sont **actuellement** dans la table `themes` (posé après l'écriture en base) |
+| tag `version_modele` du run | le chemin inverse : du run vers sa version |
+| colonne `regroupements.version_modele` | la même chose, côté base |
 
-## 7. Relectures (pour le TD 6)
+Recharger le modèle des thèmes en base, par exemple pour classer un nouvel article :
+
+```python
+import mlflow
+
+mlflow.set_tracking_uri("http://127.0.0.1:5000")
+modele = mlflow.pyfunc.load_model("models:/gazette-themes-bertopic@en-base")
+modele.predict(["Budget : l'Assemblée rejette la motion de censure"])
+```
+
+Ce que la version contient : la sauvegarde BERTopic (format `safetensors` : mots-clés, matrice
+c-TF-IDF, vecteur moyen de chaque thème) et la référence au modèle de vecteurs (nom + révision,
+pas les 470 Mo). Un nouvel article est rattaché au thème dont le vecteur moyen est le plus proche :
+c'est une approximation (UMAP et HDBSCAN ne sont pas sauvegardés dans ce format), suffisante pour
+relire et comparer les thèmes.
+
+## 7. Les thèmes du jour et le run qui les a produits
+
+**Run du 01/12/2026 à 13 h 42** (Paris) : `4de53d16c76e41bf979442e14ec242e6`, lancé à la main
+(`gazette regrouper`, via le flow Prefect `regrouper-themes`) après un `gazette retrier` (tri du
+TD 4 corrigé, voir `docs/qualite.md`, R11) et un passage complet ; version **4** de
+`gazette-themes-bertopic` (alias `en-base`).
+
+| Données | Réglages | Métriques |
+|---|---|---|
+| 330 articles propres publiés dans les 24 h précédant le run | `clustering.yaml` du dépôt (graine 42, `min_cluster_size` 4) | 25 thèmes, 12 % de bruit |
+
+| Articles | Thème | Mots-clés |
+|---:|---|---|
+| 32 | prix · hausse · 1er decembre | smic |
+| 25 | presidentielle · presidentielle 2027 · 2027 | candidat, lisnard |
+| 22 | france · stade · coupe | stade toulousain |
+| 21 | ukraine · guerre ukraine · guerre | russes, russie |
+| 18 | guerre · crimes · colons | israel, liban |
+| 16 | sarkozy · nicolas · nicolas sarkozy | appel, prison |
+| 15 | viols · ancien · faits | proces, ecole |
+| 13 | assemblee · ia · dpi | tsunami, echecs |
+| 12 | robert boulin · boulin · homme | |
+| 12 | ecologistes · accord · melenchon | jean luc |
+| … | 15 thèmes de 4 à 11 articles | voir `themes.json` du run |
+
+Les runs 1 et 2 du même jour (v1, v2) ont été faits avant la correction du prétraitement : BERTopic, réglé
+par défaut sur l'anglais, **supprimait** les lettres accentuées (« prsidentielle », « dcembre »).
+`language="multilingual"` le corrige ; `test_noms_sans_accents` le vérifie.
+
+**Durées mesurées** (Mac Apple Silicon, Docker) :
+
+| | Durée | Quand |
+|---|---:|---|
+| téléchargement du modèle de vecteurs (470 Mo) | ~4 min | une seule fois (volume `modeles`) |
+| chargement du modèle + vecteurs de ~280 articles | ~7 s + ~9 s | à chaque run, pour les articles absents du cache |
+| imports + compilation UMAP (numba) | ~10 s | à chaque run (chaque run Prefect est un nouveau processus) |
+| UMAP + HDBSCAN + c-TF-IDF, registre, suivi | ~2 s | à chaque run |
+
+Un run quotidien prend donc ~30 s ; un second run le même jour ~13 s (tout est en cache).
+
+## 8. Relectures (pour le TD 6)
 
 Pour la séance suivante : laisser tourner le pipeline (Docker allumé, PC hors veille), relire les
 thèmes de **deux journées** (`gazette themes AAAA-MM-JJ` et `affectations.csv` dans MLflow), et

@@ -5,7 +5,8 @@ Un run dit tout ce qu'il faut pour le comprendre et le refaire :
 - le modèle (nom, révision) et les versions des bibliothèques ;
 - les paramètres (tout config/clustering.yaml, et son empreinte) ;
 - les métriques (nombre de thèmes, taille médiane, part de bruit, silhouette…) ;
-- les artefacts (thèmes nommés, affectations, la config telle quelle, le modèle BERTopic).
+- les artefacts (thèmes nommés, affectations, la config telle quelle) ; le modèle BERTopic,
+  lui, est versionné au registre (modele_themes.py).
 Ce module écrit dans un run déjà ouvert ; c'est regroupement.py qui l'ouvre et le ferme.
 """
 
@@ -85,7 +86,6 @@ def journaliser(
     debut: datetime,
     fin: datetime,
     hash_: str,
-    dossier_modele: Path,
 ) -> None:
     """Écrit données, paramètres, métriques et artefacts dans le run MLflow actif."""
     tous = list(parametres(config, articles, debut, fin, hash_).items())
@@ -95,4 +95,3 @@ def journaliser(
     mlflow.log_dict(themes_json(regroupement), "themes.json")
     mlflow.log_text(affectations_csv(regroupement, articles), "affectations.csv")
     mlflow.log_artifact(str(config_path))
-    mlflow.log_artifacts(str(dossier_modele), "modele")
