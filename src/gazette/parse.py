@@ -1,18 +1,14 @@
 """Transforme un flux RSS/Atom en articles bruts (champs de la consigne du TD 3)."""
 
 import hashlib
-import html
 import json
-import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from html.parser import HTMLParser
 
 import feedparser
 
+from gazette.normalisation import borner_extrait, nettoyer_texte
 from gazette.sources import Source
-
-SUMMARY_MAX_CHARS = 300
 
 # Retirés du payload (feuille de route : « pas le texte intégral, pas les images, pas les
 # commentaires ») et tout nom de personne (RGPD : auteur, contributeurs, crédit photo).
@@ -44,29 +40,6 @@ class Lecture:
 
     articles: list[dict]
     recus: int  # nombre d'items présents dans le flux, gardés ou non
-
-
-class _TextExtractor(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.parts: list[str] = []
-
-    def handle_data(self, data: str) -> None:
-        self.parts.append(data)
-
-
-def html_to_text(value: str) -> str:
-    extractor = _TextExtractor()
-    extractor.feed(value)
-    extractor.close()
-    return re.sub(r"\s+", " ", html.unescape("".join(extractor.parts))).strip()
-
-
-def truncate(text: str, max_chars: int = SUMMARY_MAX_CHARS) -> str:
-    if len(text) <= max_chars:
-        return text
-    cut = text[: max_chars - 1].rsplit(" ", 1)[0]
-    return cut.rstrip(" ,;:.") + "…"
 
 
 def article_id(source: str, lien: str) -> str:
@@ -126,7 +99,7 @@ def parse_feed(content: bytes, source: Source, recupere_le: datetime) -> Lecture
     articles = []
     for entry in feed.entries:
         lien = (entry.get("link") or "").strip()
-        titre = html_to_text(entry.get("title") or "")
+        titre = nettoyer_texte(entry.get("title") or "")
         if not lien or not titre:
             continue
         publie_le = _publie_le(entry)
@@ -136,7 +109,7 @@ def parse_feed(content: bytes, source: Source, recupere_le: datetime) -> Lecture
                 "source": source.name,
                 "lien": lien,
                 "titre": titre,
-                "resume": truncate(html_to_text(entry.get("summary") or "")),
+                "resume": borner_extrait(nettoyer_texte(entry.get("summary") or "")),
                 "publie_le": publie_le.isoformat() if publie_le else None,
                 "recupere_le": recupere_le.isoformat(),
                 "rubrique": _rubrique(entry),
