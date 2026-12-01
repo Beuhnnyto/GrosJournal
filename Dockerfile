@@ -26,6 +26,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-editable
 COPY tests ./tests
 COPY sources.csv regles.toml ./
+COPY config ./config
 # test_chaque_regle_est_documentee lit docs/qualite.md
 COPY docs ./docs
 ENV PATH=/app/.venv/bin:$PATH
@@ -37,11 +38,22 @@ RUN useradd --uid 1000 --create-home gazette
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY sources.csv regles.toml ./
-RUN mkdir -p /app/data /app/rapports && chown gazette:gazette /app/data /app/rapports
+COPY config ./config
+# modeles : le modèle de vecteurs, téléchargé au premier run (volume) ; .cache/numba : le code
+# compilé d'UMAP. Ils doivent appartenir à l'utilisateur non root qui fait tourner le worker.
+RUN mkdir -p /app/data /app/rapports /app/modeles /app/.cache/numba \
+    && chown -R gazette:gazette /app/data /app/rapports /app/modeles /app/.cache
+# le commit de l'image, posé en tag de chaque run MLflow
+ARG GIT_COMMIT=inconnu
 ENV PATH=/app/.venv/bin:$PATH \
     SOURCES_PATH=/app/sources.csv \
     REGLES_PATH=/app/regles.toml \
     DATA_DIR=/app/data \
-    RAPPORTS_DIR=/app/rapports
+    RAPPORTS_DIR=/app/rapports \
+    CLUSTERING_PATH=/app/config/clustering.yaml \
+    HF_HOME=/app/modeles \
+    NUMBA_CACHE_DIR=/app/.cache/numba \
+    MLFLOW_DISABLE_AGENT_HINT=1 \
+    GIT_COMMIT=$GIT_COMMIT
 USER gazette
 CMD ["gazette", "serve"]
