@@ -79,3 +79,27 @@ def test_purge_les_rejets_apres_le_brut(tmp_path, monkeypatch):
 
     assert limites["bruts"] == maintenant - timedelta(days=90)
     assert limites["rejets"] == limites["bruts"] - timedelta(hours=1)
+
+
+def test_vecteurs_perimes():
+    """Après un retri, seul le vecteur d'un article resté propre dont le texte a changé périme."""
+    from gazette.normalisation import normaliser_article
+    from gazette.tri import Decision
+
+    def decision(lien, titre, regle=None):
+        brut = {**_brut(lien), "titre": titre, "resume": "extrait"}
+        return Decision(normaliser_article(brut, "x.json"), regle)
+
+    inchange = decision("https://lemonde.fr/a", "Titre A")
+    modifie = decision("https://lemonde.fr/b", "Titre B, corrigé")
+    nouveau = decision("https://lemonde.fr/c", "Titre C")
+    rejete = decision("https://lemonde.fr/d", "Titre D modifié", "R11_doublon_approche")
+    existants = {
+        inchange.article.id: ("Titre A", "extrait"),
+        modifie.article.id: ("Titre B", "extrait"),
+        rejete.article.id: ("Titre D", "extrait"),  # rejeté : sa ligne part, en cascade
+    }
+
+    perimes = qualite.vecteurs_perimes([inchange, modifie, nouveau, rejete], existants)
+
+    assert perimes == [modifie.article.id]

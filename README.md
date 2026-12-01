@@ -70,6 +70,23 @@ Après avoir modifié une règle : le passage suivant l'applique aux nouveaux ar
 `docker compose exec worker gazette retrier` l'applique aussi aux articles déjà triés. D'où vient
 un article, et pourquoi a-t-il été gardé ou rejeté : `docker compose exec worker gazette tracer <id>`.
 
+### Thèmes du jour (TD 5)
+
+Chaque jour, au premier passage après 7 h (heure de Paris), le pipeline regroupe les articles
+propres des dernières 24 h en thèmes nommés (BERTopic) via le flow Prefect `regrouper-themes`,
+et trace le run dans MLflow : http://127.0.0.1:5000, expérience `gazette-themes` ; chaque modèle
+BERTopic y devient une version de `gazette-themes-bertopic` (registre, alias `en-base` = celle des
+thèmes en base). Les réglages sont dans
+`config/clustering.yaml` ; le fonctionnement, les paramètres et où lire les runs, dans
+[docs/mlops.md](docs/mlops.md).
+
+```bash
+docker compose exec worker gazette themes      # les thèmes du jour et le run qui les a produits
+docker compose exec worker gazette regrouper   # forcer un run maintenant (flow Prefect)
+```
+
+Le premier run télécharge le modèle de vecteurs (environ 470 Mo, gardé dans le volume `modeles`).
+
 Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
 appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
 Créer une migration : `uv run alembic revision -m "ce qu'elle fait"`.
@@ -102,12 +119,15 @@ src/gazette/   sources.py (lecture de sources.csv) · fetch.py (téléchargement
                normalisation.py (nettoyage) · regles.py (règles) · tri.py (doublons)
                qualite.py (tri d'un passage, purge) · controles.py · alerte.py (Discord)
                rapport.py (rapport de qualité)
+               clustering.py (réglages) · vecteurs.py (vecteurs, cache) · themes.py (BERTopic)
+               suivi.py (MLflow) · modele_themes.py (registre) · regroupement.py (un run)
                migrations/ (Alembic) · flows.py (flow Prefect) · cli.py (commande `gazette`)
 tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés ;
                tests/serveur.py = serveur HTTP local (tests « source en panne », « deux passages »)
 regles.toml    règles d'exclusion et seuils des contrôles (monté dans le worker)
+config/        clustering.yaml : réglages du regroupement en thèmes (monté dans le worker)
 infra/         init Postgres
-docs/          cadrage, CI/CD, données, qualité
+docs/          cadrage, CI/CD, données, qualité, MLOps
 bin/           dev, test
 ```
 

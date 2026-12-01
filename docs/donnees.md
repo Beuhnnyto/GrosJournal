@@ -157,14 +157,16 @@ rejets les plus fréquents, état des contrôles. Le dossier `rapports/` n'est p
 ## 9. Contrat de données
 
 Ce que la gazette promet à ceux qui utilisent ses données (le TD 5, l'édition du TD 6).
+Les tables des thèmes (TD 5) sont décrites aux § 10 à 13.
 
-**Schéma.** `articles_propres`, `rejets` et `controles` comme décrits aux § 5 à 7, versionnés par
-Alembic (`0003`). Un changement de schéma passe par une nouvelle migration, jamais par une
+**Schéma.** `articles_propres`, `rejets` et `controles` comme décrits aux § 5 à 7, et les tables
+des thèmes aux § 10 à 13, versionnés par Alembic (`0005`). Un changement de schéma passe par une nouvelle migration, jamais par une
 modification à la main.
 
 **Fraîcheur.** Un article publié dans un flux est dans `articles_propres` au plus tard **30 min**
 après (un passage), sauf panne. Le contrôle `C05_fraicheur` sonne si aucun article n'est arrivé en
-3 h alors que le flow tourne. Limite connue : si Docker est arrêté, le flow ne tourne plus et rien
+3 h alors que le flow tourne. Les **thèmes du jour** sont calculés une fois par jour, au premier
+passage après 7 h (heure de Paris), sur les 24 h précédentes ([`mlops.md`](mlops.md)). Limite connue : si Docker est arrêté, le flow ne tourne plus et rien
 ne sonne ; la surveillance externe est prévue au TD 8. En attendant, l'interface Prefect montre les
 passages en retard.
 
@@ -176,6 +178,9 @@ passages en retard.
 | journal (`data/journal/`) | 90 jours | supprimé automatiquement |
 | `rejets` | 90 jours | lignes supprimées automatiquement |
 | `articles_propres` | 1 an | à purger (pas encore automatique) |
+| `embeddings`, `articles_themes` | comme leur article | partent avec lui (`ON DELETE CASCADE`) |
+| `regroupements`, `themes` | 1 an | à purger (pas encore automatique) ; supprimer un run supprime ses thèmes |
+| runs MLflow (volume `mlflow`) | 1 an | à purger (pas encore automatique) |
 | rapports de qualité | 1 an | à purger (pas encore automatique) |
 | éditions (TD 6) | 1 mois en ligne | puis déplacées vers un stockage froid (archive compressée hors du serveur web), supprimées à 1 an. Écrit maintenant, appliqué quand les éditions existeront. |
 
@@ -199,3 +204,57 @@ docker compose exec worker gazette tracer <id>
 Au-delà de 90 jours, le brut est purgé : il reste dans `articles_propres` la source et le lien vers
 l'article d'origine, ce qui suffit à remonter à la rédaction. Le contrôle `C06_tracabilite` vérifie
 la promesse des 90 jours à chaque passage.
+
+Pour un **thème**, la traçabilité passe par le run : `themes.run_id` = l'identifiant du run MLflow,
+qui contient les données (hash de l'entrée), le modèle, les réglages et les affectations.
+
+## 10. Table `embeddings` (TD 5)
+
+Le cache des vecteurs : un vecteur par article **et par modèle**. Créée par la migration
+`0004_themes`.
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `article_id` | `text` → `articles_propres.id` | l'article (supprimé avec lui) |
+| `modele` | `text` | `nom@révision` du modèle ; clé primaire avec `article_id` |
+| `vecteur` | `real[]` (384 nombres) | le vecteur, de longueur 1 |
+| `calcule_le` | `timestamptz` | quand il a été calculé |
+
+## 11. Table `regroupements` (TD 5)
+
+Un run de regroupement par ligne, avec le même identifiant que dans MLflow.
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `run_id` | `text`, clé primaire | identifiant du run MLflow |
+| `jour` | `date` | date de Paris du run : « le run du jour » (index) |
+| `fenetre_debut`, `fenetre_fin` | `timestamptz` | les articles publiés dans cet intervalle |
+| `nb_articles` | `integer` | taille de l'entrée |
+| `hash_entree` | `text` | sha256 des articles (triés par id) : deux runs de même hash ont vu les mêmes données |
+| `nb_themes`, `part_bruit` | `integer`, `real` | les deux métriques les plus regardées (les autres sont dans MLflow) |
+| `version_modele` | `text`, NULL possible | version de `gazette-themes-bertopic` au registre MLflow (migration `0005`) |
+| `cree_le` | `timestamptz` | quand le run a été enregistré |
+
+**Les thèmes du jour** = ceux du run le plus récent de ce `jour`.
+
+## 12. Table `themes` (TD 5)
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `id` | `serial`, clé primaire | |
+| `run_id` | `text` → `regroupements` | le run qui l'a produit (supprimé avec lui) |
+| `numero` | `integer` | numéro BERTopic : 0 = le plus gros thème du run |
+| `nom` | `text` | les 3 premiers mots-clés, sans accents (« budget · vote · deputes ») |
+| `mots_cles` | `text[]` | les 10 mots-clés, du plus au moins distinctif |
+| `taille` | `integer` | nombre d'articles |
+
+## 13. Table `articles_themes` (TD 5)
+
+Tous les articles vus par un run, **bruit compris**.
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `run_id` | `text` → `regroupements` | clé primaire avec `article_id` |
+| `article_id` | `text` → `articles_propres` | |
+| `theme_id` | `integer` → `themes`, ou `NULL` | `NULL` = bruit (l'article n'entre dans aucun thème) |
+| `probabilite` | `real` | confiance de HDBSCAN dans ce rattachement (0 pour le bruit) |

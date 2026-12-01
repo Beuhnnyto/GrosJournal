@@ -9,7 +9,14 @@ from pathlib import Path
 
 import psycopg
 
-from gazette.db import enregistrer_decisions, gardes_recents, ids_tries, purger_rejets
+from gazette.db import (
+    enregistrer_decisions,
+    gardes_recents,
+    ids_tries,
+    purger_rejets,
+    remplacer_tri,
+    textes_propres,
+)
 from gazette.normalisation import ArticleNormalise, normaliser_article
 from gazette.regles import ConfigQualite
 from gazette.storage import ids_bruts, purger_bruts, purger_journal
@@ -47,6 +54,28 @@ def trier_lot(
     depuis = min(a.publie_le for a in articles) - timedelta(hours=fenetre)
     decisions = trier(articles, config, gardes_recents(conn, depuis))
     enregistrer_decisions(conn, decisions, traite_le)
+    return decisions, erreurs
+
+
+def vecteurs_perimes(decisions: list[Decision], existants: dict[str, tuple[str, str]]) -> list[str]:
+    """Les articles qui restent propres mais dont le titre ou l'extrait nettoyé a changé (par
+    exemple après une modification du nettoyage) : leur vecteur en cache ne correspond plus."""
+    return [
+        d.article.id
+        for d in decisions
+        if d.regle is None
+        and d.article.id in existants
+        and existants[d.article.id] != (d.article.titre, d.article.resume)
+    ]
+
+
+def retrier_tout(
+    conn: psycopg.Connection, data_dir: Path, config: ConfigQualite, traite_le: datetime
+) -> tuple[list[Decision], list[str]]:
+    """Retrie tout le brut avec les règles actuelles (gazette retrier) ; décisions et erreurs."""
+    articles, erreurs = lire_a_trier(data_dir, set())
+    decisions = trier(articles, config, [])
+    remplacer_tri(conn, decisions, traite_le, vecteurs_perimes(decisions, textes_propres(conn)))
     return decisions, erreurs
 
 

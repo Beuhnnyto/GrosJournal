@@ -1,0 +1,103 @@
+"""Lecture et vérification de config/clustering.yaml (TD 5).
+
+Un fichier mal écrit doit échouer tout de suite, avec un message qui dit quoi corriger, plutôt que
+de produire en silence des thèmes calculés avec de mauvais réglages.
+"""
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+# Les clés autorisées et leur type. Une clé absente ou en trop est une erreur.
+SCHEMA: dict[str, dict[str, type]] = {
+    "planification": {"heure": int, "fenetre_heures": int, "min_articles": int},
+    "modele": {"nom": str, "revision": str},
+    "umap": {
+        "n_neighbors": int,
+        "n_components": int,
+        "min_dist": float,
+        "metric": str,
+        "random_state": int,
+        "compatibility_layout": bool,
+    },
+    "hdbscan": {"min_cluster_size": int, "min_samples": int},
+    "nommage": {"mots_cles": int, "mots_dans_le_nom": int, "ngram_max": int},
+}
+NOMS_TYPES = {int: "entier", float: "nombre", str: "texte", bool: "booléen"}
+
+
+@dataclass(frozen=True)
+class ConfigRegroupement:
+    heure: int
+    fenetre_heures: int
+    min_articles: int
+    modele_nom: str
+    modele_revision: str
+    umap: dict[str, Any]
+    hdbscan: dict[str, Any]
+    mots_cles: int
+    mots_dans_le_nom: int
+    ngram_max: int
+    empreinte: str  # sha256 du fichier : deux runs avec la même empreinte ont les mêmes réglages
+    brut: dict[str, dict[str, Any]]
+
+    @property
+    def modele(self) -> str:
+        """Nom et révision : la clé du cache des vecteurs."""
+        return f"{self.modele_nom}@{self.modele_revision}"
+
+    def aplatir(self) -> dict[str, Any]:
+        """{"umap.n_neighbors": 15, …} : la forme des paramètres d'un run MLflow."""
+        return {f"{s}.{c}": v for s, cles in self.brut.items() for c, v in cles.items()}
+
+
+def _verifier_type(nom: str, valeur: Any, attendu: type) -> Any:
+    # bool est un int pour Python : True n'est accepté que là où un booléen est attendu
+    ok = isinstance(valeur, attendu) and (attendu is bool or not isinstance(valeur, bool))
+    if attendu is float and isinstance(valeur, int) and not isinstance(valeur, bool):
+        ok, valeur = True, float(valeur)
+    if not ok:
+        raise ValueError(f"clustering.yaml : {nom} : {NOMS_TYPES[attendu]} attendu")
+    return valeur
+
+
+def charger_config(path: Path) -> ConfigRegroupement:
+    contenu = path.read_bytes()
+    donnees = yaml.safe_load(contenu) or {}
+    if not isinstance(donnees, dict):
+        raise ValueError("clustering.yaml : le fichier doit contenir des sections")
+
+    brut: dict[str, dict[str, Any]] = {}
+    for section in donnees:
+        if section not in SCHEMA:
+            raise ValueError(f"clustering.yaml : {section} : section inconnue")
+    for section, cles in SCHEMA.items():
+        valeurs = donnees.get(section)
+        if not isinstance(valeurs, dict):
+            raise ValueError(f"clustering.yaml : {section} : manquant")
+        for cle in valeurs:
+            if cle not in cles:
+                raise ValueError(f"clustering.yaml : {section}.{cle} : clé inconnue")
+        brut[section] = {}
+        for cle, attendu in cles.items():
+            if cle not in valeurs:
+                raise ValueError(f"clustering.yaml : {section}.{cle} : manquant")
+            brut[section][cle] = _verifier_type(f"{section}.{cle}", valeurs[cle], attendu)
+
+    return ConfigRegroupement(
+        heure=brut["planification"]["heure"],
+        fenetre_heures=brut["planification"]["fenetre_heures"],
+        min_articles=brut["planification"]["min_articles"],
+        modele_nom=brut["modele"]["nom"],
+        modele_revision=brut["modele"]["revision"],
+        umap=dict(brut["umap"]),
+        hdbscan=dict(brut["hdbscan"]),
+        mots_cles=brut["nommage"]["mots_cles"],
+        mots_dans_le_nom=brut["nommage"]["mots_dans_le_nom"],
+        ngram_max=brut["nommage"]["ngram_max"],
+        empreinte=hashlib.sha256(contenu).hexdigest(),
+        brut=brut,
+    )

@@ -153,7 +153,10 @@ proche qui doit être gardé.
 ### R11_doublon_approche
 - **Écarte :** un titre presque identique à un article déjà gardé (à moins de 48 h). La mesure est
   l'indice de Jaccard : mots en commun ÷ mots distincts des deux titres. Seuils : **0.85** entre
-  sources différentes, **0.6** dans une même source.
+  sources différentes, **0.6** dans une même source. Chaque article déjà gardé est jugé à **son**
+  seuil, et l'article est rattaché au plus ressemblant de ceux qui le dépassent (au plus ancien en
+  cas d'égalité) : un article d'une autre source à 0.8 ne masque pas un doublon de la même source
+  à 0.7 (`test_r11_meme_source_pas_masque_par_une_autre_source`).
 - **Pourquoi :** une reprise à peine retouchée. Le seuil est **haut** exprès : deux rédactions qui
   écrivent chacune leur titre sur le même sujet restent toutes les deux (c'est l'information « six
   titres en parlent »), et le TD 5 les regroupera.
