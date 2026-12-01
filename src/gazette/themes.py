@@ -9,7 +9,7 @@ Pas de Prefect, pas de base, pas de MLflow ici : regroupement.py assemble le tou
 
 import hashlib
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
@@ -45,10 +45,16 @@ class ArticleFenetre:
 
 @dataclass(frozen=True)
 class Theme:
-    numero: int  # numéro BERTopic : 0 = le plus gros thème
+    numero: int  # numéro BERTopic : 0 = le plus gros thème ; 1000 et plus : arbre des faits divers
     nom: str
     mots_cles: tuple[str, ...]
     taille: int
+    # « sujet » (BERTopic) ; arbre des faits divers : « faits_divers » (la racine),
+    # « departement », « commune », « lieu_inconnu »
+    type: str = "sujet"
+    parent: int | None = None  # numéro du thème parent (arbre des faits divers)
+    departement: str | None = None  # code (« 31 »)
+    code_insee: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,9 @@ class RunTermine:
     regroupement: Regroupement
     metriques: dict[str, float]
     version_modele: str  # version de gazette-themes-bertopic au registre MLflow
+    # l'arbre Faits divers > département > commune, et le nœud de chaque fait divers
+    themes_faits_divers: list[Theme] = field(default_factory=list)
+    affectations_faits_divers: list[Affectation] = field(default_factory=list)
 
 
 def hash_entree(articles: list[ArticleFenetre]) -> str:

@@ -1,0 +1,70 @@
+# Faits divers (TD 5) : repérés après le tri, écartés du regroupement en thèmes, et rangés par
+# commune et département pour le frontend. Voir docs/faits_divers.md.
+#
+# Un fait divers est un événement isolé : deux faits divers n'ont en commun que leur genre
+# (accident, agression) ou leur lieu. Laissés dans BERTopic, ils formaient des thèmes absurdes
+# (« pres toulouse · balles » : cinq faits sans rapport, près de Toulouse).
+
+# 1. La rédaction l'a étiqueté fait divers : rubrique RSS, ou segment du chemin du lien
+#    (ouest-france.fr/societe/faits-divers/…). Fait divers, même sans lieu trouvé.
+etiquettes:
+  rubriques: [Faits divers, Accidents, Disparitions, Sécurité]
+  chemins: [faits-divers]
+
+# 2. Rubrique justice : fait divers SEULEMENT si l'on trouve le lieu des faits (commune ou
+#    département). « Procès d'un instituteur … à Bordeaux » oui ; l'affaire Sarkozy non (thème à
+#    part entière). Le rôle d'une personne (« maire de Béziers ») ne compte pas comme lieu.
+justice:
+  rubriques: [Justice]
+  chemins: [police-justice, justice]
+
+# 3. Sans étiquette (La Croix, Le Monde…) : un de ces débuts de mots dans le titre ou l'extrait,
+#    ET un lieu en France (commune ou département). « Kiev : 5 morts » n'en est pas un.
+#    Des expressions précises plutôt que des mots seuls : « accident » attrapait « accident
+#    industriel », « noyé » attrapait « noyé dans le brouillard » (essais du 01/12/2026).
+mots_cles:
+  - accident de la route
+  - accident de la circulation
+  - accident mortel
+  - collision
+  - percut
+  - carambolage
+  - sortie de route
+  - délit de fuite
+  - chauffard
+  - noyade
+  - incendie
+  - cambriol
+  - braquage
+  - agress
+  - poignard
+  - coups de couteau
+  - mortellement
+  - retrouvé mort
+  - retrouvée morte
+  - corps sans vie
+  - interpellé
+  - interpellée
+  - garde à vue
+  - écroué
+  - séquestr
+  - disparition inquiétante
+  - fusillade
+  - rixe
+  - criblé de balles
+  - meurtre
+  - tué
+  - corps d'
+  - corps de
+  - reconstitution
+  - pédocrimin
+  - pédopornograph
+  - abus sexuels
+  - violé
+  - viols
+
+lieux:
+  # Communes homonymes de mots courants en politique ou au calendrier : jamais lues comme lieu
+  ignores: [Matignon, Beauvau, Mars, Noël, Paques, Pâques, Bar, Son, Die, Lux, Vie, Y]
+  # « tribunal de Paris », « cour d'assises de Toulouse » : le lieu du procès, pas de l'événement
+  juridictions: [tribunal, cour, assises, parquet, procureur, prud'hommes, juge, jugé, jugée]

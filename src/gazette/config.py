@@ -22,6 +22,8 @@ class Settings:
     clustering_path: Path = Path("config/clustering.yaml")
     mlflow_tracking_uri: str | None = None  # sans serveur MLflow, pas de thèmes (non tracés)
     git_commit: str = "inconnu"  # commit de l'image, posé au build (tag des runs)
+    # règles des faits divers ; communes.csv et departements.csv sont dans le même dossier
+    faits_divers_path: Path = Path("config/faits_divers.yaml")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -39,4 +41,5 @@ class Settings:
             clustering_path=Path(os.environ.get("CLUSTERING_PATH", "config/clustering.yaml")),
             mlflow_tracking_uri=os.environ.get("MLFLOW_TRACKING_URI") or None,
             git_commit=os.environ.get("GIT_COMMIT") or "inconnu",
+            faits_divers_path=Path(os.environ.get("FAITS_DIVERS_PATH", "config/faits_divers.yaml")),
         )

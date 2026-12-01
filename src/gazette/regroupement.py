@@ -10,8 +10,10 @@ encodeur. `regrouper_depuis_base` est la colle commune au flow (flows.py) et à 
 
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import mlflow
 import psycopg
@@ -22,11 +24,13 @@ from gazette.db import (
     CacheBase,
     articles_fenetre,
     enregistrer_regroupement,
+    faits_divers_recents,
     prendre_verrou_regroupement,
 )
+from gazette.faits_divers import arbre_faits_divers, noms_departements
 from gazette.modele_themes import enregistrer_modele, marquer_en_base
 from gazette.rapport import jour_paris
-from gazette.suivi import EXPERIENCE, journaliser
+from gazette.suivi import EXPERIENCE, journaliser, journaliser_faits_divers
 from gazette.themes import ArticleFenetre, RunTermine, hash_entree, metriques, regrouper
 from gazette.vecteurs import CacheVecteurs, Encodeur, encodeur_st, vectoriser
 
@@ -39,6 +43,15 @@ class RegroupementEnCours(RuntimeError):
     """Un autre regroupement tourne déjà : on ne lance pas le second."""
 
 
+@dataclass(frozen=True)
+class ExclusDuRun:
+    """Les faits divers de la fenêtre, écartés du regroupement (tracés dans le run)."""
+
+    faits_divers: list[dict[str, Any]]
+    regles_path: Path
+    departements: dict[str, str]  # code → nom, pour nommer les nœuds de l'arbre
+
+
 def executer_run(
     articles: list[ArticleFenetre],
     cache: CacheVecteurs,
@@ -49,6 +62,7 @@ def executer_run(
     declencheur: str,
     config_path: Path,
     git_commit: str,
+    exclus: ExclusDuRun | None = None,
 ) -> RunTermine | None:
     """Regroupe `articles` et trace le run. None s'il y a trop peu d'articles (aucun run).
 
@@ -77,19 +91,35 @@ def executer_run(
         chrono.etape("regroupement")
         mesures = metriques(regroupement.affectations, vecteurs)
         mesures["vecteurs_calcules"] = calcules
+        themes_fd, affectations_fd = [], []
+        if exclus is not None:
+            # le cluster à part : Faits divers > département > commune
+            themes_fd, affectations_fd = arbre_faits_divers(
+                exclus.faits_divers, exclus.departements
+            )
+            mesures["faits_divers_exclus"] = len(exclus.faits_divers)
+            mesures["faits_divers_communes"] = sum(t.type == "commune" for t in themes_fd)
+            mesures["faits_divers_departements"] = sum(t.type == "departement" for t in themes_fd)
         with tempfile.TemporaryDirectory() as dossier:
             # sans les poids du modèle de vecteurs : seulement son nom (révision dans le run)
             regroupement.modele.save(
                 dossier,
                 serialization="safetensors",
                 save_ctfidf=True,
-                save_embedding_model=config.modele_nom,  # le nom seulement, pas les poids
+                # False : sinon BERTopic.load (rechargement depuis le registre) téléchargerait le
+                # modèle de vecteurs sans sa révision figée. ModeleThemes le charge lui-même,
+                # avec nom ET révision (model_config).
+                save_embedding_model=False,
             )
             version_modele = enregistrer_modele(
                 Path(dossier), config.modele_nom, config.modele_revision
             )
         chrono.etape("registre")
         journaliser(regroupement, articles, config, config_path, mesures, debut, maintenant, hash_)
+        if exclus is not None:
+            journaliser_faits_divers(
+                exclus.faits_divers, exclus.regles_path, themes_fd, affectations_fd
+            )
         chrono.etape("suivi")
         mlflow.log_metrics(chrono.durees(debut_chrono))
         mlflow.set_tag("version_modele", version_modele)
@@ -102,6 +132,8 @@ def executer_run(
         regroupement=regroupement,
         metriques={**mesures, **chrono.durees(debut_chrono)},
         version_modele=version_modele,
+        themes_faits_divers=themes_fd,
+        affectations_faits_divers=affectations_fd,
     )
 
 
@@ -140,9 +172,14 @@ def regrouper_depuis_base(
         if not prendre_verrou_regroupement(conn):
             raise RegroupementEnCours("un regroupement est déjà en cours : rien de lancé")
         conn.commit()  # le verrou tient jusqu'à la fermeture, transaction ou pas
-        articles = articles_fenetre(conn, debut, maintenant)
+        articles = articles_fenetre(conn, debut, maintenant)  # sans les faits divers
         if len(articles) < config.min_articles:
             return None, len(articles)
+        exclus = ExclusDuRun(
+            faits_divers_recents(conn, debut, maintenant),
+            settings.faits_divers_path,
+            noms_departements(settings.faits_divers_path.parent),
+        )
         run = executer_run(
             articles,
             CacheBase(conn),
@@ -152,6 +189,7 @@ def regrouper_depuis_base(
             declencheur=declencheur,
             config_path=settings.clustering_path,
             git_commit=settings.git_commit,
+            exclus=exclus,
         )
         # écrit APRÈS la fin du run MLflow : pas de thèmes en base sans run tracé
         enregistrer_regroupement(conn, run)

@@ -15,6 +15,7 @@ from alembic.config import Config
 from psycopg.rows import dict_row
 
 from gazette.collect import EtatSource
+from gazette.faits_divers import ArticleAClasser, FaitDivers
 from gazette.normalisation import mots_titre
 from gazette.sources import Source
 from gazette.themes import ArticleFenetre, RunTermine
@@ -276,10 +277,13 @@ class CacheBase:
 def articles_fenetre(
     conn: psycopg.Connection, debut: datetime, fin: datetime
 ) -> list[ArticleFenetre]:
-    """Les articles propres publiés dans [debut, fin[, triés par id."""
+    """Les articles propres publiés dans [debut, fin[, triés par id, SANS les faits divers :
+    un fait divers est un événement isolé, il ne fait pas un thème (voir faits_divers.py)."""
     cur = conn.execute(
-        "SELECT id, source, titre, extrait FROM articles_propres"
-        " WHERE publie_le >= %s AND publie_le < %s ORDER BY id",
+        "SELECT id, source, titre, extrait FROM articles_propres a"
+        " WHERE publie_le >= %s AND publie_le < %s"
+        " AND NOT EXISTS (SELECT 1 FROM faits_divers f WHERE f.article_id = a.id)"
+        " ORDER BY id",
         (debut, fin),
     )
     return [ArticleFenetre(i, s, t, texte_article(t, e)) for i, s, t, e in cur.fetchall()]
@@ -323,17 +327,32 @@ def enregistrer_regroupement(conn: psycopg.Connection, run: RunTermine) -> None:
             ),
         )
         ids: dict[int, int] = {}
-        for t in r.themes:
+        # les sujets, puis l'arbre des faits divers (parents avant enfants : parent_id est connu)
+        for t in [*r.themes, *run.themes_faits_divers]:
             cur.execute(
-                "INSERT INTO themes (run_id, numero, nom, mots_cles, taille)"
-                " VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                (run.run_id, t.numero, t.nom, list(t.mots_cles), t.taille),
+                "INSERT INTO themes (run_id, numero, nom, mots_cles, taille, type, parent_id,"
+                " departement, code_insee) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                " RETURNING id",
+                (
+                    run.run_id,
+                    t.numero,
+                    t.nom,
+                    list(t.mots_cles),
+                    t.taille,
+                    t.type,
+                    ids[t.parent] if t.parent is not None else None,
+                    t.departement,
+                    t.code_insee,
+                ),
             )
             ids[t.numero] = cur.fetchone()[0]
         cur.executemany(
             "INSERT INTO articles_themes (run_id, article_id, theme_id, probabilite)"
             " VALUES (%s, %s, %s, %s)",
-            [(run.run_id, a.article_id, ids.get(a.numero), a.probabilite) for a in r.affectations],
+            [
+                (run.run_id, a.article_id, ids.get(a.numero), a.probabilite)
+                for a in [*r.affectations, *run.affectations_faits_divers]
+            ],
         )
 
 
@@ -353,8 +372,100 @@ def themes_du_jour(
         if run is None:
             return None
         cur.execute(
-            "SELECT numero, nom, mots_cles, taille FROM themes WHERE run_id = %s"
-            " ORDER BY taille DESC, numero",
+            "SELECT t.id, t.numero, t.nom, t.mots_cles, t.taille, t.type, t.departement,"
+            " t.code_insee, p.numero AS parent FROM themes t"
+            " LEFT JOIN themes p ON p.id = t.parent_id WHERE t.run_id = %s"
+            " ORDER BY t.type <> 'sujet', CASE WHEN t.type = 'sujet' THEN -t.taille END, t.numero",
             (run["run_id"],),
         )
         return run, cur.fetchall()
+
+
+# --- TD 5 : faits divers -----------------------------------------------------------------------
+
+
+def articles_a_classer(
+    conn: psycopg.Connection, traite_le: datetime | None = None
+) -> list[ArticleAClasser]:
+    """Les articles propres triés à `traite_le` (un passage), ou tous si None (recalcul)."""
+    sql = "SELECT id, titre, extrait, lien, rubrique FROM articles_propres"
+    cur = (
+        conn.execute(sql + " WHERE traite_le = %s", (traite_le,))
+        if traite_le is not None
+        else conn.execute(sql)
+    )
+    return [ArticleAClasser(*ligne) for ligne in cur.fetchall()]
+
+
+def enregistrer_faits_divers(
+    conn: psycopg.Connection, examines: Sequence[str], faits: Sequence[FaitDivers]
+) -> None:
+    """Remplace le classement des articles `examines` par `faits`, en une transaction."""
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("DELETE FROM faits_divers WHERE article_id = ANY(%s)", (list(examines),))
+        cur.executemany(
+            "INSERT INTO faits_divers (article_id, signal, commune, code_insee, departement)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            [
+                (
+                    f.article_id,
+                    f.signal,
+                    f.lieu.commune.nom if f.lieu and f.lieu.commune else None,
+                    f.lieu.commune.code_insee if f.lieu and f.lieu.commune else None,
+                    f.lieu.departement if f.lieu else None,
+                )
+                for f in faits
+            ],
+        )
+
+
+def faits_divers_recents(
+    conn: psycopg.Connection,
+    debut: datetime,
+    fin: datetime,
+    code_insee: str | None = None,
+    departement: str | None = None,
+) -> list[dict[str, Any]]:
+    """Les faits divers publiés dans [debut, fin[, du plus récent au plus ancien.
+
+    La requête du frontend : filtrés par commune (code INSEE) ou par département (code), ou tous.
+    Filtrer par département rend aussi les faits divers dont seul le département est connu.
+    """
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT a.id, a.source, a.titre, a.lien, a.publie_le, f.commune, f.code_insee,"
+            " f.departement, f.signal"
+            " FROM faits_divers f JOIN articles_propres a ON a.id = f.article_id"
+            " WHERE a.publie_le >= %s AND a.publie_le < %s"
+            " AND (%s::text IS NULL OR f.code_insee = %s)"
+            " AND (%s::text IS NULL OR f.departement = %s)"
+            " ORDER BY a.publie_le DESC",
+            (debut, fin, code_insee, code_insee, departement, departement),
+        )
+        return cur.fetchall()
+
+
+def faits_divers_du_run(
+    conn: psycopg.Connection,
+    run_id: str,
+    code_insee: str | None = None,
+    departement: str | None = None,
+) -> list[dict[str, Any]]:
+    """Les articles du cluster « Faits divers » d'un run : la requête du frontend.
+
+    Une commune : les articles de son nœud. Un département : ceux de son nœud (faits divers
+    sans commune) et de ses communes. Rien : tout l'arbre. Chaque ligne dit son nœud (`groupe`).
+    """
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT a.id, a.source, a.titre, a.lien, a.publie_le, t.nom AS groupe, t.type,"
+            " t.departement, t.code_insee"
+            " FROM articles_themes x JOIN themes t ON t.id = x.theme_id"
+            " JOIN articles_propres a ON a.id = x.article_id"
+            " WHERE x.run_id = %s AND t.type IN ('departement', 'commune', 'lieu_inconnu')"
+            " AND (%s::text IS NULL OR t.code_insee = %s)"
+            " AND (%s::text IS NULL OR t.departement = %s)"
+            " ORDER BY a.publie_le DESC",
+            (run_id, code_insee, code_insee, departement, departement),
+        )
+        return cur.fetchall()
