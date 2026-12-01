@@ -111,6 +111,29 @@ def test_r11_meme_source():
     assert regles == [None, "R11_doublon_approche", None]
 
 
+def test_r11_meme_source_pas_masque_par_une_autre_source():
+    """Un doublon de la même source (0.6, seuil 0.6) n'est pas caché par un article d'une autre
+    source plus ressemblant (0.78) mais sous son propre seuil (0.85)."""
+    a = _article(
+        "La Croix",
+        "alpha bravo charlie delta echo foxtrot india juliett",
+        "2026-11-30T08:00:00+00:00",
+    )
+    b = _article(
+        "Le Monde", "alpha bravo charlie delta echo foxtrot golf kilo", "2026-11-30T08:30:00+00:00"
+    )
+    x = _article(
+        "La Croix", "alpha bravo charlie delta echo foxtrot golf hotel", "2026-11-30T09:00:00+00:00"
+    )
+    assert jaccard(x.mots, a.mots) == 0.6 and round(jaccard(x.mots, b.mots), 2) == 0.78
+
+    decisions = {d.article.id: d for d in trier([a, b, x], CONFIG, [])}
+
+    assert decisions[x.id].regle == "R11_doublon_approche"
+    assert decisions[x.id].doublon_de == a.id
+    assert decisions[x.id].detail == "Jaccard 0.60 avec La Croix"
+
+
 def test_fenetre_48h():
     a = _article("Le Monde", "Le même titre exactement", "2026-11-28T08:00:00+00:00")
     b = _article("Libération", "Le même titre exactement", "2026-11-30T09:00:00+00:00")  # +49 h
