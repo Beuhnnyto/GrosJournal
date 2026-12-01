@@ -23,9 +23,10 @@ from gazette.db import (
     lire_etats,
     synchroniser_sources,
 )
+from gazette.faits_divers import dessiner_arbre
 from gazette.journal import ecrire_evenement, evenement_passage, evenement_source
 from gazette.modele_themes import NOM_MODELE
-from gazette.qualite import purger, trier_lot
+from gazette.qualite import purger, reperer_faits_divers, trier_lot
 from gazette.rapport import calculer_stats, construire_rapport, ecrire_rapport, jour_paris
 from gazette.regles import ConfigQualite, charger_regles
 from gazette.regroupement import RegroupementEnCours, lien_run, regrouper_depuis_base
@@ -59,6 +60,18 @@ def trier_nouveaux(settings: Settings, config: ConfigQualite, passage: datetime)
     rejetes = len(decisions) - gardes
     logger.info(f"tri : {gardes} gardés, {rejetes} rejetés")
     return gardes, rejetes
+
+
+@task(name="reperer-faits-divers", cache_policy=NO_CACHE)
+def reperer_faits_divers_du_passage(settings: Settings, passage: datetime) -> int:
+    """Les faits divers parmi les articles gardés à ce passage (écartés ensuite des thèmes)."""
+    with psycopg.connect(settings.database_url) as conn:
+        faits, examines = reperer_faits_divers(conn, settings.faits_divers_path, passage)
+    localises = sum(1 for f in faits if f.lieu and f.lieu.commune)
+    get_run_logger().info(
+        f"faits divers : {len(faits)} sur {examines} article(s), dont {localises} avec commune"
+    )
+    return len(faits)
 
 
 @task(name="controler-qualite", cache_policy=NO_CACHE)
@@ -134,6 +147,9 @@ def markdown_themes(run: RunTermine, lien: str) -> str:
     ]
     for t in sorted(run.regroupement.themes, key=lambda t: -t.taille):
         lignes.append(f"| {t.nom} | {t.taille} | {', '.join(t.mots_cles[:6])} |")
+    if run.themes_faits_divers:
+        arbre = [(t.numero, t.parent, t.nom, t.taille) for t in run.themes_faits_divers]
+        lignes += ["", "## Faits divers (hors thèmes)", "", "```", *dessiner_arbre(arbre), "```"]
     return "\n".join(lignes)
 
 
@@ -241,6 +257,7 @@ def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
     # passage avec un message clair, mais les articles du passage sont déjà collectés.
     config = charger_regles(settings.regles_path)
     trier_nouveaux(settings, config, maintenant)
+    reperer_faits_divers_du_passage(settings, maintenant)
     resultats = controler_qualite(settings, config, maintenant)
     rapport_qualite(settings, maintenant, resultats)
     purger_anciens(settings, config, maintenant)

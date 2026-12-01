@@ -78,11 +78,13 @@ et trace le run dans MLflow : http://127.0.0.1:5000, expérience `gazette-themes
 BERTopic y devient une version de `gazette-themes-bertopic` (registre, alias `en-base` = celle des
 thèmes en base). Les réglages sont dans
 `config/clustering.yaml` ; le fonctionnement, les paramètres et où lire les runs, dans
-[docs/mlops.md](docs/mlops.md).
+[docs/mlops.md](docs/mlops.md). Les faits divers sont écartés des thèmes et rangés par commune
+et département : [docs/faits_divers.md](docs/faits_divers.md).
 
 ```bash
 docker compose exec worker gazette themes      # les thèmes du jour et le run qui les a produits
 docker compose exec worker gazette regrouper   # forcer un run maintenant (flow Prefect)
+docker compose exec worker gazette faits-divers --commune Toulouse   # ou --departement 31
 ```
 
 Le premier run télécharge le modèle de vecteurs (environ 470 Mo, gardé dans le volume `modeles`).
