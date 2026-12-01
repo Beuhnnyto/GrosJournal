@@ -1,13 +1,14 @@
-"""SQL du projet : migrations (Alembic), table `sources`, et tables du tri (TD 4).
+"""SQL du projet : migrations (Alembic), table `sources`, tables du tri (TD 4) et des thèmes (TD 5).
 
 Les contrôles et le rapport gardent leurs requêtes de lecture près d'eux (controles.py,
 rapport.py).
 """
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
+import numpy as np
 import psycopg
 from alembic import command
 from alembic.config import Config
@@ -16,7 +17,9 @@ from psycopg.rows import dict_row
 from gazette.collect import EtatSource
 from gazette.normalisation import mots_titre
 from gazette.sources import Source
+from gazette.themes import ArticleFenetre, RunTermine
 from gazette.tri import Decision, Garde
+from gazette.vecteurs import texte_article
 
 
 def url_sqlalchemy(database_url: str) -> str:
@@ -166,31 +169,65 @@ def enregistrer_decisions(
     """Range chaque article dans articles_propres ou dans rejets (un seul commit)."""
     with conn.cursor() as cur:
         for d in decisions:
-            a = d.article
-            valeurs = {
-                "id": a.id,
-                "source": a.source,
-                "lien": a.lien,
-                "titre": a.titre,
-                "resume": a.resume,
-                "publie_le": a.publie_le,
-                "date_estimee": a.date_estimee,
-                "rubrique": a.rubrique,
-                "chemin_brut": a.chemin_brut,
-                "recupere_le": a.recupere_le,
-                "traite_le": traite_le,
-                "regle": d.regle,
-                "detail": d.detail,
-                "doublon_de": d.doublon_de,
-            }
-            cur.execute(PROPRE if d.regle is None else REJET, valeurs)
+            cur.execute(PROPRE if d.regle is None else REJET, _valeurs(d, traite_le))
     conn.commit()
 
 
-def vider_tri(conn: psycopg.Connection) -> None:
-    """Oublie tout le tri (avant `gazette retrier`) ; les fichiers bruts ne sont pas touchés."""
-    conn.execute("TRUNCATE articles_propres, rejets")
-    conn.commit()
+def _valeurs(d: Decision, traite_le: datetime) -> dict[str, Any]:
+    a = d.article
+    return {
+        "id": a.id,
+        "source": a.source,
+        "lien": a.lien,
+        "titre": a.titre,
+        "resume": a.resume,
+        "publie_le": a.publie_le,
+        "date_estimee": a.date_estimee,
+        "rubrique": a.rubrique,
+        "chemin_brut": a.chemin_brut,
+        "recupere_le": a.recupere_le,
+        "traite_le": traite_le,
+        "regle": d.regle,
+        "detail": d.detail,
+        "doublon_de": d.doublon_de,
+    }
+
+
+PROPRE_A_JOUR = PROPRE.replace(
+    "ON CONFLICT (id) DO NOTHING",
+    "ON CONFLICT (id) DO UPDATE SET source = EXCLUDED.source, lien = EXCLUDED.lien,"
+    " titre = EXCLUDED.titre, extrait = EXCLUDED.extrait, publie_le = EXCLUDED.publie_le,"
+    " date_estimee = EXCLUDED.date_estimee, rubrique = EXCLUDED.rubrique,"
+    " chemin_brut = EXCLUDED.chemin_brut, recupere_le = EXCLUDED.recupere_le,"
+    " traite_le = EXCLUDED.traite_le",
+)
+
+
+def textes_propres(conn: psycopg.Connection) -> dict[str, tuple[str, str]]:
+    """{id: (titre, extrait)} de tous les articles propres."""
+    cur = conn.execute("SELECT id, titre, extrait FROM articles_propres")
+    return {i: (t, e) for i, t, e in cur.fetchall()}
+
+
+def remplacer_tri(
+    conn: psycopg.Connection,
+    decisions: Sequence[Decision],
+    traite_le: datetime,
+    vecteurs_perimes: Sequence[str],
+) -> None:
+    """Remplace le tri par `decisions` (gazette retrier), en une transaction.
+
+    Pas de TRUNCATE : `embeddings` et `articles_themes` (TD 5) pointent vers articles_propres.
+    Un article qui reste propre garde sa ligne, donc son vecteur et ses thèmes passés ; un article
+    devenu rejeté quitte articles_propres (et, en cascade, ses vecteurs et ses affectations).
+    """
+    rejetes = [d.article.id for d in decisions if d.regle is not None]
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("DELETE FROM rejets")
+        cur.execute("DELETE FROM articles_propres WHERE id = ANY(%s)", (rejetes,))
+        cur.execute("DELETE FROM embeddings WHERE article_id = ANY(%s)", (list(vecteurs_perimes),))
+        for d in decisions:
+            cur.execute(PROPRE_A_JOUR if d.regle is None else REJET, _valeurs(d, traite_le))
 
 
 def purger_rejets(conn: psycopg.Connection, avant: datetime) -> int:
@@ -208,3 +245,116 @@ def chercher_article(conn: psycopg.Connection, article_id: str) -> dict[str, Any
             if ligne:
                 return {"table": table, **ligne}
     return None
+
+
+# --- TD 5 : vecteurs et thèmes -----------------------------------------------------------------
+
+
+class CacheBase:
+    """Le cache des vecteurs dans la table `embeddings` (même contrat que vecteurs.CacheMemoire)."""
+
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self.conn = conn
+
+    def lire(self, ids: list[str], modele: str) -> dict[str, np.ndarray]:
+        cur = self.conn.execute(
+            "SELECT article_id, vecteur FROM embeddings WHERE modele = %s AND article_id = ANY(%s)",
+            (modele, ids),
+        )
+        return {i: np.asarray(v, dtype=np.float32) for i, v in cur.fetchall()}
+
+    def ecrire(self, vecteurs: dict[str, np.ndarray], modele: str) -> None:
+        with self.conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO embeddings (article_id, modele, vecteur) VALUES (%s, %s, %s)"
+                " ON CONFLICT DO NOTHING",
+                [(i, modele, [float(x) for x in v]) for i, v in vecteurs.items()],
+            )
+        self.conn.commit()
+
+
+def articles_fenetre(
+    conn: psycopg.Connection, debut: datetime, fin: datetime
+) -> list[ArticleFenetre]:
+    """Les articles propres publiés dans [debut, fin[, triés par id."""
+    cur = conn.execute(
+        "SELECT id, source, titre, extrait FROM articles_propres"
+        " WHERE publie_le >= %s AND publie_le < %s ORDER BY id",
+        (debut, fin),
+    )
+    return [ArticleFenetre(i, s, t, texte_article(t, e)) for i, s, t, e in cur.fetchall()]
+
+
+VERROU_REGROUPEMENT = 5_2026_12_01  # identifiant arbitraire, propre à la gazette
+
+
+def prendre_verrou_regroupement(conn: psycopg.Connection) -> bool:
+    """Un seul regroupement à la fois (pipeline ou `gazette regrouper`) : deux runs simultanés
+    chargent deux fois le modèle et peuvent saturer la mémoire de Docker (vu le 01/12/2026).
+
+    Verrou consultatif PostgreSQL : rendu tout seul quand la connexion se ferme, même si le
+    processus plante. Renvoie False si un autre regroupement le tient déjà.
+    """
+    return conn.execute("SELECT pg_try_advisory_lock(%s)", (VERROU_REGROUPEMENT,)).fetchone()[0]
+
+
+def jour_dernier_regroupement(conn: psycopg.Connection) -> date | None:
+    return conn.execute("SELECT max(jour) FROM regroupements").fetchone()[0]
+
+
+def enregistrer_regroupement(conn: psycopg.Connection, run: RunTermine) -> None:
+    """Le run, ses thèmes et ses affectations, en une seule transaction."""
+    r, m = run.regroupement, run.metriques
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO regroupements (run_id, jour, fenetre_debut, fenetre_fin, nb_articles,"
+            " hash_entree, nb_themes, part_bruit, version_modele)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                run.run_id,
+                run.jour,
+                run.fenetre_debut,
+                run.fenetre_fin,
+                int(m["nb_articles"]),
+                run.hash_entree,
+                int(m["nb_themes"]),
+                m["part_bruit"],
+                run.version_modele,
+            ),
+        )
+        ids: dict[int, int] = {}
+        for t in r.themes:
+            cur.execute(
+                "INSERT INTO themes (run_id, numero, nom, mots_cles, taille)"
+                " VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (run.run_id, t.numero, t.nom, list(t.mots_cles), t.taille),
+            )
+            ids[t.numero] = cur.fetchone()[0]
+        cur.executemany(
+            "INSERT INTO articles_themes (run_id, article_id, theme_id, probabilite)"
+            " VALUES (%s, %s, %s, %s)",
+            [(run.run_id, a.article_id, ids.get(a.numero), a.probabilite) for a in r.affectations],
+        )
+
+
+def themes_du_jour(
+    conn: psycopg.Connection, jour: date | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Le dernier run du `jour` (du plus récent si None) et ses thèmes, les plus gros d'abord."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        if jour is None:
+            cur.execute("SELECT * FROM regroupements ORDER BY jour DESC, cree_le DESC LIMIT 1")
+        else:
+            cur.execute(
+                "SELECT * FROM regroupements WHERE jour = %s ORDER BY cree_le DESC LIMIT 1",
+                (jour,),
+            )
+        run = cur.fetchone()
+        if run is None:
+            return None
+        cur.execute(
+            "SELECT numero, nom, mots_cles, taille FROM themes WHERE run_id = %s"
+            " ORDER BY taille DESC, numero",
+            (run["run_id"],),
+        )
+        return run, cur.fetchall()

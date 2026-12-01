@@ -4,6 +4,8 @@ x-app: &app
   build:
     context: .
     target: runtime
+    args:
+      GIT_COMMIT: ${GIT_COMMIT:-inconnu}
   image: gazette:dev
   restart: unless-stopped
 
@@ -50,6 +52,32 @@ services:
       retries: 30
       start_period: 10s
 
+  # Suivi des runs de regroupement (TD 5) : paramètres, métriques, artefacts.
+  # Base SQLite et artefacts dans le volume `mlflow` ; le worker envoie ses artefacts par HTTP.
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.18.0
+    restart: unless-stopped
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --backend-store-uri=sqlite:////mlflow/mlflow.db
+      - --artifacts-destination=/mlflow/artifacts
+      - --serve-artifacts
+      # le serveur refuse les noms d'hôte inconnus : celui du réseau Compose et celui du PC
+      - --allowed-hosts=mlflow:5000,localhost:5000,127.0.0.1:5000
+    volumes:
+      - mlflow:/mlflow
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${MLFLOW_PORT:-5000}:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
   # Migre la base, puis sert le flow `ingest-feeds` (toutes les 30 min, Europe/Paris) et exécute les runs
   worker:
     <<: *app
@@ -60,17 +88,26 @@ services:
       PREFECT_HOME: /tmp/prefect
       # alerte des contrôles de qualité (TD 4) : l'adresse est dans .env, jamais dans le dépôt
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      # thèmes du jour (TD 5) : sans serveur MLflow, pas de thèmes (ils ne seraient pas tracés)
+      MLFLOW_TRACKING_URI: http://mlflow:5000
     volumes:
       - ./data:/app/data
       - ./sources.csv:/app/sources.csv:ro
       # règles modifiables sans reconstruire l'image ; rapports lisibles depuis ce PC
       - ./regles.toml:/app/regles.toml:ro
       - ./rapports:/app/rapports
+      # réglages du regroupement, modifiables sans reconstruire ; modèle de vecteurs téléchargé une fois
+      - ./config:/app/config:ro
+      - modeles:/app/modeles
     depends_on:
       postgres:
         condition: service_healthy
       prefect:
         condition: service_healthy
+      mlflow:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  mlflow:
+  modeles:

@@ -1,0 +1,30 @@
+# Regroupement des articles en thèmes (TD 5). Tout réglage du regroupement est ici, et nulle part
+# ailleurs : chaque run MLflow enregistre ce fichier tel qu'il était, avec son empreinte (sha256).
+# Voir docs/mlops.md.
+
+planification:
+  heure: 7                 # premier passage après 7 h (heure de Paris) sans run du jour
+  fenetre_heures: 24       # articles propres publiés dans les 24 h précédant le run
+  min_articles: 20         # en dessous, pas de run (pas assez de matière pour des thèmes)
+
+modele:                    # le modèle qui transforme un texte en vecteur de 384 nombres
+  nom: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+  revision: e8f8c211226b894fcb81acc59f3b34ba3efd5f42   # commit Hugging Face, figé
+
+umap:                      # réduit les 384 dimensions avant le regroupement
+  n_neighbors: 15          # combien de voisins comptent pour chaque article (local ↔ global)
+  n_components: 5          # nombre de dimensions gardées
+  min_dist: 0.0            # 0 : les articles proches sont tassés ensemble (bon pour regrouper)
+  metric: cosine           # deux textes sont proches si leurs vecteurs pointent dans le même sens
+  random_state: 42         # graine du hasard : même entrée + même graine = mêmes thèmes
+  compatibility_layout: true  # garde l'algorithme d'UMAP 0.5 ; les versions futures en
+                              # changeront par défaut, ce qui changerait les thèmes
+
+hdbscan:                   # forme les groupes ; ce qui n'entre dans aucun groupe est du « bruit »
+  min_cluster_size: 4      # un thème = au moins 4 articles
+  min_samples: 2           # plus haut = plus prudent (plus de bruit, groupes plus nets)
+
+nommage:
+  mots_cles: 10            # mots-clés gardés par thème (c-TF-IDF)
+  mots_dans_le_nom: 3      # le nom d'un thème = ses 3 premiers mots-clés
+  ngram_max: 2             # mots-clés d'un ou deux mots (« rima hassan »)

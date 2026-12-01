@@ -1,4 +1,5 @@
-"""Flow Prefect : un passage = collecte (TD 3), puis tri, contrôles, rapport et purge (TD 4)."""
+"""Flow Prefect : un passage = collecte (TD 3), puis tri, contrôles, rapport et purge (TD 4),
+puis, une fois par jour, le regroupement en thèmes (TD 5)."""
 
 import time
 from dataclasses import asdict
@@ -12,15 +13,24 @@ from prefect.artifacts import create_markdown_artifact, create_table_artifact
 from prefect.cache_policies import NO_CACHE
 
 from gazette.alerte import changements, envoyer_discord, raison_echec
+from gazette.clustering import charger_config
 from gazette.collect import Bilan, EtatSource, apres_passage, collecter, ligne_journal, ligne_totaux
 from gazette.config import Settings
 from gazette.controles import ResultatControle, enregistrer_controles, etats_precedents, verifier
-from gazette.db import enregistrer_etat, lire_etats, synchroniser_sources
+from gazette.db import (
+    enregistrer_etat,
+    jour_dernier_regroupement,
+    lire_etats,
+    synchroniser_sources,
+)
 from gazette.journal import ecrire_evenement, evenement_passage, evenement_source
+from gazette.modele_themes import NOM_MODELE
 from gazette.qualite import purger, trier_lot
 from gazette.rapport import calculer_stats, construire_rapport, ecrire_rapport, jour_paris
 from gazette.regles import ConfigQualite, charger_regles
+from gazette.regroupement import RegroupementEnCours, lien_run, regrouper_depuis_base
 from gazette.sources import load_sources
+from gazette.themes import RunTermine, doit_regrouper
 
 
 # Pas de `retries` Prefect : la reprise est faite dans fetch.telecharger, qui sait distinguer
@@ -110,6 +120,76 @@ def purger_anciens(settings: Settings, config: ConfigQualite, passage: datetime)
     return purges
 
 
+def markdown_themes(run: RunTermine, lien: str) -> str:
+    m = run.metriques
+    lignes = [
+        f"# Thèmes du {run.jour:%d/%m/%Y}",
+        "",
+        f"{int(m['nb_articles'])} articles, {int(m['nb_themes'])} thèmes, "
+        f"{m['part_bruit']:.0%} de bruit — [run MLflow {run.run_id}]({lien}), "
+        f"modèle `{NOM_MODELE}` v{run.version_modele}",
+        "",
+        "| thème | articles | mots-clés |",
+        "|---|---:|---|",
+    ]
+    for t in sorted(run.regroupement.themes, key=lambda t: -t.taille):
+        lignes.append(f"| {t.nom} | {t.taille} | {', '.join(t.mots_cles[:6])} |")
+    return "\n".join(lignes)
+
+
+def themes_a_faire(settings: Settings, passage: datetime) -> bool:
+    """Vrai au premier passage du jour après l'heure prévue, tant qu'il n'y a pas de run du jour."""
+    config = charger_config(settings.clustering_path)
+    with psycopg.connect(settings.database_url) as conn:
+        dernier = jour_dernier_regroupement(conn)
+    return doit_regrouper(passage, dernier, config.heure)
+
+
+@task(name="calculer-themes", cache_policy=NO_CACHE)
+def calculer_themes(settings: Settings, passage: datetime, declencheur: str) -> RunTermine | None:
+    """Vecteurs → BERTopic → MLflow (run + version au registre) → base."""
+    logger = get_run_logger()
+    config = charger_config(settings.clustering_path)
+    try:
+        run, nb = regrouper_depuis_base(settings, config, passage, declencheur)
+    except RegroupementEnCours as exc:
+        logger.info(f"thèmes : {exc}")
+        return None
+    if run is None:
+        logger.warning(
+            f"thèmes : pas assez d'articles sur {config.fenetre_heures} h "
+            f"({nb}, minimum {config.min_articles}) ; pas de run"
+        )
+        return None
+    m = run.metriques
+    logger.info(
+        f"thèmes : {int(m['nb_themes'])} thèmes sur {int(m['nb_articles'])} articles, "
+        f"{m['part_bruit']:.0%} de bruit, {m['duree_s']} s "
+        f"(vecteurs {m['duree_vecteurs_s']} s, regroupement {m['duree_regroupement_s']} s, "
+        f"registre {m['duree_registre_s']} s) — run {run.run_id}, "
+        f"modèle {NOM_MODELE} v{run.version_modele}"
+    )
+    return run
+
+
+@flow(name="regrouper-themes", flow_run_name="themes-{declencheur}")
+def regrouper_themes(declencheur: str = "manuel") -> str | None:
+    """Les thèmes des dernières 24 h, tout de suite. Renvoie l'id du run MLflow (None : pas de run).
+
+    Lancé par `ingest-feeds` une fois par jour (declencheur=pipeline), par `gazette regrouper`,
+    ou par le bouton « Run » du déploiement regrouper-themes/a-la-demande dans l'UI Prefect.
+    """
+    settings = Settings.from_env()
+    run = calculer_themes(settings, datetime.now(UTC), declencheur)
+    if run is None:
+        return None
+    lien = lien_run(settings.mlflow_tracking_uri, run.run_id)
+    create_markdown_artifact(
+        key="themes-du-jour", markdown=markdown_themes(run, lien), description=lien
+    )
+    return run.run_id
+
+
 @flow(name="ingest-feeds")
 def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
     """Collecte chaque source active, puis trie, contrôle, rapporte et purge.
@@ -164,6 +244,14 @@ def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
     resultats = controler_qualite(settings, config, maintenant)
     rapport_qualite(settings, maintenant, resultats)
     purger_anciens(settings, config, maintenant)
+    # TD 5 : après le nettoyage, et seulement au premier passage du jour après 7 h. Un
+    # regroupement raté écrit une ligne ERROR mais ne fait pas échouer le passage (la collecte
+    # est faite) ; comme il n'y a toujours pas de run du jour, il est retenté au passage suivant.
+    try:
+        if themes_a_faire(settings, maintenant):
+            regrouper_themes(declencheur="pipeline")
+    except Exception:
+        logger.exception("thèmes non calculés ; nouvel essai au passage suivant")
 
     echecs = [nom for nom, b in bilans.items() if b.statut == "echec"]
     if echecs:

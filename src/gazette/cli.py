@@ -3,7 +3,7 @@
 import argparse
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import httpx
 import psycopg
@@ -17,9 +17,9 @@ from gazette.db import (
     migrer,
     reveiller,
     tableau_sources,
-    vider_tri,
+    themes_du_jour,
 )
-from gazette.qualite import trier_lot
+from gazette.qualite import retrier_tout
 from gazette.regles import charger_regles
 from gazette.sources import Source
 from gazette.storage import nettoyer_payloads
@@ -51,8 +51,7 @@ def _retrier(settings: Settings) -> None:
     config = charger_regles(settings.regles_path)
     migrer(settings.database_url)
     with psycopg.connect(settings.database_url) as conn:
-        vider_tri(conn)
-        decisions, erreurs = trier_lot(conn, settings.data_dir, config, datetime.now(UTC))
+        decisions, erreurs = retrier_tout(conn, settings.data_dir, config, datetime.now(UTC))
     gardes = sum(d.regle is None for d in decisions)
     print(f"{gardes} gardés, {len(decisions) - gardes} rejetés")
     for erreur in erreurs:
@@ -72,6 +71,33 @@ def _tracer(settings: Settings, article_id: str) -> None:
         sys.exit(f"\nFichier brut purgé ou absent : {brut} (rétention : 90 jours)")
     print(f"\n--- {brut}")
     print(json.dumps(json.loads(brut.read_text(encoding="utf-8")), ensure_ascii=False, indent=2))
+
+
+def _regrouper(settings: Settings) -> None:
+    """Un run tout de suite, sans condition d'heure, via le flow Prefect regrouper-themes."""
+    from gazette.flows import regrouper_themes  # long à charger
+
+    migrer(settings.database_url)
+    run_id = regrouper_themes(declencheur="manuel")
+    if run_id is None:
+        sys.exit("pas de run (voir le journal ci-dessus)")
+    _afficher_themes(settings, None)
+
+
+def _afficher_themes(settings: Settings, jour: date | None) -> None:
+    """Les thèmes du jour (le dernier run de ce jour) et le run qui les a produits."""
+    with psycopg.connect(settings.database_url) as conn:
+        resultat = themes_du_jour(conn, jour)
+    if resultat is None:
+        sys.exit("aucun regroupement en base" + (f" pour le {jour:%d/%m/%Y}" if jour else ""))
+    run, themes = resultat
+    print(
+        f"run {run['run_id']} — {run['jour']:%d/%m/%Y} — {run['nb_articles']} articles, "
+        f"{run['part_bruit']:.0%} de bruit — modèle gazette-themes-bertopic "
+        f"v{run['version_modele']}"
+    )
+    for t in themes:
+        print(f"{t['taille']:>4}  {t['nom']:<40} {', '.join(t['mots_cles'][:5])}")
 
 
 def main() -> None:
@@ -94,6 +120,11 @@ def main() -> None:
     tracer = sub.add_parser("tracer", help="d'où vient un article : sa décision et son brut")
     tracer.add_argument("id", help="id de l'article (64 caractères hexadécimaux)")
     sub.add_parser("alerte-test", help="envoyer un message de test sur le webhook Discord")
+    sub.add_parser(
+        "regrouper", help="regrouper les articles des dernières 24 h en thèmes, maintenant"
+    )
+    themes = sub.add_parser("themes", help="les thèmes du jour et le run qui les a produits")
+    themes.add_argument("jour", nargs="?", type=date.fromisoformat, help="AAAA-MM-JJ")
     args = parser.parse_args()
     settings = Settings.from_env()
 
@@ -105,13 +136,21 @@ def main() -> None:
         migrer(settings.database_url)
         ingest_feeds(sources_path=args.sources)
     elif args.command == "serve":
+        from prefect import serve
         from prefect.schedules import Cron
 
-        from gazette.flows import ingest_feeds
+        from gazette.flows import ingest_feeds, regrouper_themes
 
         migrer(settings.database_url)
-        ingest_feeds.serve(
-            name="toutes-les-30-min", schedules=[Cron(PLANNING, timezone="Europe/Paris")]
+        # deux déploiements : le passage planifié, et les thèmes à la demande (bouton « Run »).
+        # limit=1 : un seul run à la fois. Au redémarrage, Prefect rattrape les passages
+        # manqués ; lancés ensemble, ils triaient les mêmes articles en parallèle (vu le 01/12).
+        serve(
+            ingest_feeds.to_deployment(
+                name="toutes-les-30-min", schedules=[Cron(PLANNING, timezone="Europe/Paris")]
+            ),
+            regrouper_themes.to_deployment(name="a-la-demande"),
+            limit=1,
         )
     elif args.command == "etat":
         _etat(settings)
@@ -135,6 +174,10 @@ def main() -> None:
         except httpx.HTTPError as exc:
             sys.exit(f"alerte non envoyée : {raison_echec(exc)}")
         print("message de test envoyé sur Discord")
+    elif args.command == "regrouper":
+        _regrouper(settings)
+    elif args.command == "themes":
+        _afficher_themes(settings, args.jour)
 
 
 if __name__ == "__main__":
