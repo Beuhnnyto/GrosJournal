@@ -150,24 +150,16 @@ def calculer_themes(settings: Settings, passage: datetime, declencheur: str) -> 
     """Vecteurs → BERTopic → MLflow (run + version au registre) → base."""
     logger = get_run_logger()
     config = charger_config(settings.clustering_path)
-    run, nb = regrouper_depuis_base(settings, config, passage, declencheur)
+    try:
+        run, nb = regrouper_depuis_base(settings, config, passage, declencheur)
+    except RegroupementEnCours as exc:
+        logger.info(f"thèmes : {exc}")
+        return None
     if run is None:
         logger.warning(
             f"thèmes : pas assez d'articles sur {config.fenetre_heures} h "
             f"({nb}, minimum {config.min_articles}) ; pas de run"
         )
-<<<<<<< HEAD
-=======
-        create_markdown_artifact(
-            key="themes-du-jour", markdown=markdown_themes(run, lien), description=lien
-        )
-        return run.run_id
-    except RegroupementEnCours as exc:
-        logger.info(f"thèmes : {exc}")
-        return None
-    except Exception:
-        logger.exception("thèmes non calculés ; nouvel essai au passage suivant")
->>>>>>> 0923a39779fc000b2083f9c68d90d8a0083d41c4
         return None
     m = run.metriques
     logger.info(

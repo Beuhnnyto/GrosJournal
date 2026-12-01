@@ -18,17 +18,13 @@ import psycopg
 
 from gazette.clustering import ConfigRegroupement
 from gazette.config import Settings
-<<<<<<< HEAD
-from gazette.db import CacheBase, articles_fenetre, enregistrer_regroupement
-from gazette.modele_themes import enregistrer_modele, marquer_en_base
-=======
 from gazette.db import (
     CacheBase,
     articles_fenetre,
     enregistrer_regroupement,
     prendre_verrou_regroupement,
 )
->>>>>>> 0923a39779fc000b2083f9c68d90d8a0083d41c4
+from gazette.modele_themes import enregistrer_modele, marquer_en_base
 from gazette.rapport import jour_paris
 from gazette.suivi import EXPERIENCE, journaliser
 from gazette.themes import ArticleFenetre, RunTermine, hash_entree, metriques, regrouper
