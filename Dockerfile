@@ -25,7 +25,9 @@ FROM builder AS test
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-editable
 COPY tests ./tests
-COPY sources.csv ./
+COPY sources.csv regles.toml ./
+# test_chaque_regle_est_documentee lit docs/qualite.md
+COPY docs ./docs
 ENV PATH=/app/.venv/bin:$PATH
 CMD ["sh", "-c", "ruff check . && ruff format --check . && pytest"]
 
@@ -34,10 +36,12 @@ FROM base AS runtime
 RUN useradd --uid 1000 --create-home gazette
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-COPY sources.csv ./
-RUN mkdir -p /app/data && chown gazette:gazette /app/data
+COPY sources.csv regles.toml ./
+RUN mkdir -p /app/data /app/rapports && chown gazette:gazette /app/data /app/rapports
 ENV PATH=/app/.venv/bin:$PATH \
     SOURCES_PATH=/app/sources.csv \
-    DATA_DIR=/app/data
+    REGLES_PATH=/app/regles.toml \
+    DATA_DIR=/app/data \
+    RAPPORTS_DIR=/app/rapports
 USER gazette
 CMD ["gazette", "serve"]
