@@ -13,7 +13,10 @@
 4. **Build** : image Docker multi-étapes (cible `runtime`), avec un utilisateur non root ; seul le venv est copié dans l'image finale.
 5. **Push** : seulement sur `main`, vers `ghcr.io/beuhnnyto/grosjournal`, avec le tag `YYYYMMDDHHMMSS-sha` (UTC + 7 caractères du commit) et `latest`. Sur une PR, l'image est construite mais pas publiée.
 6. Le build n'est lancé que si le lint, les tests et l'évaluation sont verts : une CI rouge ne publie rien.
-7. **Merge** : une protection de branche sur `main` exige que les checks `lint`, `test`, `evaluer` et `image` soient verts, ainsi qu'une relecture.
+   Si l'un d'eux est rouge, le job `image` ne « saute » pas (GitHub compterait un job sauté comme
+   réussi) : il tourne et **échoue** explicitement, ce qui bloque le merge.
+7. **Merge** : le ruleset de `main` exige les checks `lint`, `test` et `image` (qui reflète `evaluer`,
+   point 6), interdit le push forcé et la suppression, et impose de passer par une PR.
 8. **Reproductibilité** : les versions sont figées par `uv.lock` ; `bin/test` rejoue en local les vérifications de la CI.
 9. **Déploiement des réglages** (TD 6) : après le merge, le serveur lit `config/clustering.yaml` sur `main`
    (`CONFIG_DEPUIS`) et met la nouvelle version en service au run suivant (`docs/mlops.md` § 11).

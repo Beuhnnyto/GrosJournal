@@ -62,13 +62,22 @@ jobs:
       - run: uv sync --locked
       - run: uv run gazette evaluer
 
+  # `image` est le check obligatoire qui ferme la porte du merge. Sans `if`, un job amont rouge le
+  # ferait « sauter », et GitHub compte un job sauté comme réussi : la PR resterait mergeable avec
+  # `evaluer` rouge. On le fait donc tourner quand même et échouer explicitement.
   image:
     needs: [lint, test, evaluer]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
+      - name: lint, test et evaluer sont verts
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          echo "::error::lint=${{ needs.lint.result }} test=${{ needs.test.result }} evaluer=${{ needs.evaluer.result }} : pas d'image, merge bloqué"
+          exit 1
       - uses: actions/checkout@v7
       - name: Tag YYYYMMDDHHMMSS-sha
         id: meta
