@@ -170,3 +170,14 @@ def test_ecart_absolu_dans_la_fenetre():
     )
 
     assert trier([article], CONFIG, [plus_recent])[0].regle == "R10_doublon_exact"
+
+
+def test_jamais_doublon_de_lui_meme():
+    # vu le 01/12 : deux passages simultanés ; le second retrouvait l'article déjà gardé par le
+    # premier parmi les « gardés récents », et le rejetait comme « doublon exact » de lui-même
+    article = _article("Le Monde", "Un titre déjà gardé", "2026-11-30T09:00:00+00:00")
+    lui_meme = Garde(article.id, article.source, article.publie_le, article.mots)
+
+    [decision] = trier([article], CONFIG, [lui_meme])
+
+    assert decision.regle is None
