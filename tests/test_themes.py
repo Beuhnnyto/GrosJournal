@@ -1,5 +1,6 @@
 import random
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -87,6 +88,24 @@ def test_noms_sans_accents(resultat):
     # « tempte » : c'est ce que fait BERTopic avec language="english", sa valeur par défaut)
     assert {"tempete", "deputes", "assemblee"} <= mots
     assert not {"tempte", "dputs", "assemble"} & mots
+
+
+def test_noms_sans_mois_ni_nombres():
+    """Des mots présents dans TOUT un nuage, donc très distinctifs, mais qui ne disent pas le
+    sujet : ils ne doivent jamais nommer un thème (« novembre · deux · famille », run v7)."""
+    articles, vecteurs = trois_nuages()
+    bavards = [
+        replace(a, texte=f"{a.texte} novembre deux 2027 1er matin pres")
+        if a.id.startswith("n0")
+        else a
+        for a in articles
+    ]
+
+    r = regrouper(bavards, vecteurs, CONFIG)
+
+    mots = {m for t in r.themes for cle in t.mots_cles for m in cle.split()}
+    assert not {"novembre", "deux", "2027", "1er", "matin", "pres"} & mots
+    assert {"budget", "deputes"} & mots  # le vrai sujet du nuage reste nommé
 
 
 def test_regrouper_reproductible(resultat):

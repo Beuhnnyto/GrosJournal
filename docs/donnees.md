@@ -158,10 +158,10 @@ rejets les plus fréquents, état des contrôles. Le dossier `rapports/` n'est p
 
 Ce que la gazette promet à ceux qui utilisent ses données (le TD 5, l'édition du TD 6).
 Les tables des thèmes (TD 5) sont décrites aux § 10 à 13, celles de l'évaluation et du
-registre (TD 6) aux § 14 à 17.
+registre (TD 6) aux § 14 à 17, celle des faits divers au § 18.
 
 **Schéma.** `articles_propres`, `rejets` et `controles` comme décrits aux § 5 à 7, les tables
-des thèmes aux § 10 à 13 et du registre aux § 14 à 17, versionnés par Alembic (`0006`). Un changement de schéma passe par une nouvelle migration, jamais par une
+des thèmes aux § 10 à 13, du registre aux § 14 à 17 et des faits divers au § 18, versionnés par Alembic (`0008`). Un changement de schéma passe par une nouvelle migration, jamais par une
 modification à la main.
 
 **Fraîcheur.** Un article publié dans un flux est dans `articles_propres` au plus tard **30 min**
@@ -251,7 +251,12 @@ Un run de regroupement par ligne, avec le même identifiant que dans MLflow.
 | `numero` | `integer` | numéro BERTopic : 0 = le plus gros thème du run |
 | `nom` | `text` | les 3 premiers mots-clés, sans accents (« budget · vote · deputes ») |
 | `mots_cles` | `text[]` | les 10 mots-clés, du plus au moins distinctif |
-| `taille` | `integer` | nombre d'articles |
+| `taille` | `integer` | nombre d'articles (pour un nœud de l'arbre : tout son sous-arbre) |
+| `type` | `text` | `sujet` (BERTopic) ; arbre des faits divers : `faits_divers` (racine), `departement`, `commune`, `lieu_inconnu` (migration `0007`) |
+| `parent_id` | `integer` → `themes`, NULL possible | le nœud parent dans l'arbre des faits divers (NULL : sujet ou racine) |
+| `departement`, `code_insee` | `text`, NULL possible | le lieu d'un nœud `departement` ou `commune` : les filtres du frontend |
+
+Les numéros de l'arbre des faits divers commencent à 1000. Voir [`faits_divers.md`](faits_divers.md), § 3.
 
 ## 13. Table `articles_themes` (TD 5)
 
@@ -322,3 +327,21 @@ Les réponses de `gazette relire`.
 | `theme_id` | `integer`, NULL possible | son thème au moment de la relecture (NULL = bruit) |
 | `reponse` | `text` | `o` (bien placé), `n`, `?` (je ne sais pas) |
 | `par_qui`, `relu_le` | `text`, `timestamptz` | qui a relu, et quand |
+
+## 18. Table `faits_divers` (TD 5)
+
+Les articles propres reconnus comme faits divers, avec leur lieu ; ils sont écartés du
+regroupement en thèmes et servis au frontend par commune ou département. Les règles et le
+repérage du lieu sont décrits dans [`faits_divers.md`](faits_divers.md). Migration `0007`.
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `article_id` | `text` → `articles_propres`, clé primaire | supprimé avec l'article |
+| `signal` | `text` | ce qui l'a fait reconnaître : `rubrique:Faits divers`, `chemin:faits-divers`, `justice+lieu`, `mot:collision`… |
+| `commune` | `text`, NULL possible | nom officiel ; NULL si seul le département est connu, ou aucun lieu |
+| `code_insee` | `text`, NULL possible | code INSEE de la commune (index) : le filtre « ville » du frontend |
+| `departement` | `text`, NULL possible | code (« 31 », « 2A ») (index) : le filtre « département » |
+| `repere_le` | `timestamptz` | quand le classement a été fait |
+
+Un article examiné qui n'est pas un fait divers n'a pas de ligne. Reclassé à chaque `gazette
+retrier` et `gazette faits-divers --recalculer`.

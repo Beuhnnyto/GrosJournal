@@ -26,6 +26,8 @@ class Settings:
     # d'où viennent les nouvelles versions de clustering.yaml : None = le fichier monté
     # (développement) ; « github:proprio/depot@branche » sur le serveur (TD 6)
     config_depuis: str | None = None
+    # règles des faits divers ; communes.csv et departements.csv sont dans le même dossier
+    faits_divers_path: Path = Path("config/faits_divers.yaml")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -45,4 +47,5 @@ class Settings:
             git_commit=os.environ.get("GIT_COMMIT") or "inconnu",
             evaluation_path=Path(os.environ.get("EVALUATION_PATH", "config/evaluation.yaml")),
             config_depuis=os.environ.get("CONFIG_DEPUIS") or None,
+            faits_divers_path=Path(os.environ.get("FAITS_DIVERS_PATH", "config/faits_divers.yaml")),
         )

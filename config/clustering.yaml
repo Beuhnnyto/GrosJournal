@@ -21,7 +21,9 @@ umap:                      # réduit les 384 dimensions avant le regroupement
                               # changeront par défaut, ce qui changerait les thèmes
 
 hdbscan:                   # forme les groupes ; ce qui n'entre dans aucun groupe est du « bruit »
-  min_cluster_size: 4      # un thème = au moins 4 articles
+  min_cluster_size: 4      # un thème = au moins 4 articles, quel que soit le volume…
+  min_cluster_fraction: 0.025  # …et au moins 2,5 % des articles du jour (8 sur 330) : 5 à 15
+                               # thèmes par jour (TD 6). Fixe à 4 : 27 thèmes sur 330 articles.
   min_samples: 2           # plus haut = plus prudent (plus de bruit, groupes plus nets)
 
 nommage:

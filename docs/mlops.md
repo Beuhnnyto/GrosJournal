@@ -97,9 +97,9 @@ nommé `themes-AAAA-MM-JJ`. Chaque run contient :
 | Parameters : données | `fenetre_debut`, `fenetre_fin`, `nb_articles`, `hash_entree`, `source.<nom>` (articles par source) |
 | Parameters : modèle | `modele_nom`, `modele_revision`, `version.bertopic`, `version.sentence_transformers`, `version.umap_learn`, `version.hdbscan`, `version.scikit_learn` |
 | Parameters : réglages | tout `clustering.yaml` (`umap.n_neighbors`…) et son empreinte `config_empreinte` (sha256) |
-| Metrics | `nb_articles`, `nb_themes`, `taille_mediane`, `part_bruit`, `part_plus_gros_theme`, `silhouette`, `vecteurs_calcules` (et `relecture_bien_places` après une relecture) |
+| Metrics | `nb_articles`, `nb_themes`, `taille_mediane`, `part_bruit`, `part_plus_gros_theme`, `silhouette`, `vecteurs_calcules`, `faits_divers_exclus`, `faits_divers_departements` (et `relecture_bien_places` après une relecture) |
 | Metrics : durées | `duree_s` (total) et une par étape : `duree_vecteurs_s`, `duree_regroupement_s`, `duree_registre_s`, `duree_suivi_s` — à regarder en premier quand un run est lent |
-| Artifacts | `themes.json` (noms, mots-clés, tailles), `affectations.csv` (chaque article et son thème, ou `bruit`), `clustering.yaml` de la version en service, `evaluation.yaml` tel qu'utilisé (TD 6) |
+| Artifacts | `themes.json` (noms, mots-clés, tailles), `affectations.csv` (chaque article et son thème, ou `bruit`), `clustering.yaml` de la version en service, `evaluation.yaml` tel qu'utilisé (TD 6), `faits_divers_arbre.json`, `faits_divers.csv` et `faits_divers.yaml` (le cluster « Faits divers », voir [`faits_divers.md`](faits_divers.md)) |
 | Logged models | `modele` : le BERTopic du run, version du registre (§ 6) |
 | Tags | `declencheur` (`pipeline` ou `manuel`), `git_commit` (commit de l'image), `version_modele`, `version` (version des réglages, § 10), `verdict` et `raisons` (§ 9) |
 
