@@ -27,7 +27,7 @@ from gazette.journal import ecrire_evenement, evenement_passage, evenement_sourc
 from gazette.qualite import purger, trier_lot
 from gazette.rapport import calculer_stats, construire_rapport, ecrire_rapport, jour_paris
 from gazette.regles import ConfigQualite, charger_regles
-from gazette.regroupement import lien_run, regrouper_depuis_base
+from gazette.regroupement import RegroupementEnCours, lien_run, regrouper_depuis_base
 from gazette.sources import load_sources
 from gazette.themes import RunTermine, doit_regrouper
 
@@ -171,6 +171,9 @@ def regrouper_du_jour(settings: Settings, passage: datetime) -> str | None:
             key="themes-du-jour", markdown=markdown_themes(run, lien), description=lien
         )
         return run.run_id
+    except RegroupementEnCours as exc:
+        logger.info(f"thèmes : {exc}")
+        return None
     except Exception:
         logger.exception("thèmes non calculés ; nouvel essai au passage suivant")
         return None
