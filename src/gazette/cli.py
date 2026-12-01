@@ -154,8 +154,12 @@ def main() -> None:
         from gazette.flows import ingest_feeds
 
         migrer(settings.database_url)
+        # limit=1 : un seul passage à la fois. Au redémarrage, Prefect rattrape les passages
+        # manqués ; lancés ensemble, ils triaient les mêmes articles en parallèle (vu le 01/12).
         ingest_feeds.serve(
-            name="toutes-les-30-min", schedules=[Cron(PLANNING, timezone="Europe/Paris")]
+            name="toutes-les-30-min",
+            schedules=[Cron(PLANNING, timezone="Europe/Paris")],
+            limit=1,
         )
     elif args.command == "etat":
         _etat(settings)
