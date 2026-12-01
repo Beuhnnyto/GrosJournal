@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Lance l'environnement de dev : Postgres + serveur Prefect + worker.
+# Lance l'environnement de dev : Postgres + Prefect + MLflow + worker.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-mkdir -p data  # créé par nous (et non par Docker en root) pour rester inscriptible
+# Dossiers montés dans le worker : créés par nous. Sinon Docker les crée en root (Linux) et le
+# worker, non root, ne peut pas y écrire (le rapport de qualité faisait échouer tout le passage).
+mkdir -p data rapports
 docker compose up --build --detach --wait "$@"
 
 cat <<MSG
