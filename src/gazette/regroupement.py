@@ -18,8 +18,17 @@ import psycopg
 
 from gazette.clustering import ConfigRegroupement
 from gazette.config import Settings
+<<<<<<< HEAD
 from gazette.db import CacheBase, articles_fenetre, enregistrer_regroupement
 from gazette.modele_themes import enregistrer_modele, marquer_en_base
+=======
+from gazette.db import (
+    CacheBase,
+    articles_fenetre,
+    enregistrer_regroupement,
+    prendre_verrou_regroupement,
+)
+>>>>>>> 0923a39779fc000b2083f9c68d90d8a0083d41c4
 from gazette.rapport import jour_paris
 from gazette.suivi import EXPERIENCE, journaliser
 from gazette.themes import ArticleFenetre, RunTermine, hash_entree, metriques, regrouper
@@ -28,6 +37,10 @@ from gazette.vecteurs import CacheVecteurs, Encodeur, encodeur_st, vectoriser
 LIEN_INTERNE = "http://mlflow:5000"
 # 127.0.0.1 et non localhost : sur macOS, localhost:5000 tombe sur le récepteur AirPlay (403)
 LIEN_PC = "http://127.0.0.1:5000"
+
+
+class RegroupementEnCours(RuntimeError):
+    """Un autre regroupement tourne déjà : on ne lance pas le second."""
 
 
 def executer_run(
@@ -69,9 +82,12 @@ def executer_run(
         mesures = metriques(regroupement.affectations, vecteurs)
         mesures["vecteurs_calcules"] = calcules
         with tempfile.TemporaryDirectory() as dossier:
-            # sans le modèle de vecteurs : il est désigné par son nom et sa révision
+            # sans les poids du modèle de vecteurs : seulement son nom (révision dans le run)
             regroupement.modele.save(
-                dossier, serialization="safetensors", save_ctfidf=True, save_embedding_model=False
+                dossier,
+                serialization="safetensors",
+                save_ctfidf=True,
+                save_embedding_model=config.modele_nom,  # le nom seulement, pas les poids
             )
             version_modele = enregistrer_modele(
                 Path(dossier), config.modele_nom, config.modele_revision
@@ -117,13 +133,17 @@ def regrouper_depuis_base(
 ) -> tuple[RunTermine | None, int]:
     """Lit la fenêtre en base, lance le run, enregistre les thèmes. Renvoie (run, nb d'articles).
 
-    Lève RuntimeError si MLFLOW_TRACKING_URI manque : pas de thèmes non tracés.
+    Lève RuntimeError si MLFLOW_TRACKING_URI manque : pas de thèmes non tracés ; et
+    RegroupementEnCours si un autre regroupement tourne déjà.
     """
     if not settings.mlflow_tracking_uri:
         raise RuntimeError("MLFLOW_TRACKING_URI absent : thèmes non calculés (non tracés)")
     mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
     debut = maintenant - timedelta(hours=config.fenetre_heures)
     with psycopg.connect(settings.database_url) as conn:
+        if not prendre_verrou_regroupement(conn):
+            raise RegroupementEnCours("un regroupement est déjà en cours : rien de lancé")
+        conn.commit()  # le verrou tient jusqu'à la fermeture, transaction ou pas
         articles = articles_fenetre(conn, debut, maintenant)
         if len(articles) < config.min_articles:
             return None, len(articles)

@@ -285,6 +285,19 @@ def articles_fenetre(
     return [ArticleFenetre(i, s, t, texte_article(t, e)) for i, s, t, e in cur.fetchall()]
 
 
+VERROU_REGROUPEMENT = 5_2026_12_01  # identifiant arbitraire, propre à la gazette
+
+
+def prendre_verrou_regroupement(conn: psycopg.Connection) -> bool:
+    """Un seul regroupement à la fois (pipeline ou `gazette regrouper`) : deux runs simultanés
+    chargent deux fois le modèle et peuvent saturer la mémoire de Docker (vu le 01/12/2026).
+
+    Verrou consultatif PostgreSQL : rendu tout seul quand la connexion se ferme, même si le
+    processus plante. Renvoie False si un autre regroupement le tient déjà.
+    """
+    return conn.execute("SELECT pg_try_advisory_lock(%s)", (VERROU_REGROUPEMENT,)).fetchone()[0]
+
+
 def jour_dernier_regroupement(conn: psycopg.Connection) -> date | None:
     return conn.execute("SELECT max(jour) FROM regroupements").fetchone()[0]
 
