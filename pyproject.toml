@@ -6,10 +6,15 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.13",
+    "bertopic>=0.17,<0.18",
     "feedparser>=6.0.11",
     "httpx>=0.28",
+    "mlflow-skinny>=3.18,<4",
     "prefect>=3.9,<4",
     "psycopg[binary]>=3.2",
+    "pyyaml>=6",
+    "sentence-transformers>=5",
+    "torch>=2.6",
 ]
 
 [project.scripts]
@@ -20,6 +25,16 @@ dev = [
     "pytest>=8",
     "ruff>=0.15",
 ]
+
+# TD 5 : torch (requis par sentence-transformers) en version processeur seul. Sans cet index,
+# Linux installe la version avec les bibliothèques NVIDIA : plusieurs Go inutiles ici.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
 
 [build-system]
 requires = ["hatchling"]
