@@ -2,10 +2,13 @@
 
 import argparse
 import json
+import os
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import httpx
+import numpy as np
 import psycopg
 
 from gazette.alerte import envoyer_discord, raison_echec
@@ -13,13 +16,20 @@ from gazette.collect import SEUIL_SOMMEIL
 from gazette.config import Settings
 from gazette.db import (
     chercher_article,
+    echantillon_relecture,
+    enregistrer_relectures,
+    evaluation_existe,
     format_date,
+    historique_recent,
+    lister_versions,
+    marquer_revue,
     migrer,
     reveiller,
     tableau_sources,
     themes_du_jour,
 )
 from gazette.qualite import retrier_tout
+from gazette.rapport import jour_paris
 from gazette.regles import charger_regles
 from gazette.sources import Source
 from gazette.storage import nettoyer_payloads
@@ -100,7 +110,173 @@ def _afficher_themes(settings: Settings, jour: date | None) -> None:
         print(f"{t['taille']:>4}  {t['nom']:<40} {', '.join(t['mots_cles'][:5])}")
 
 
-def main() -> None:
+def _par_defaut() -> str:
+    return os.environ.get("USER") or os.environ.get("USERNAME") or "inconnu"
+
+
+def _copier_alias(settings: Settings, conn: psycopg.Connection) -> None:
+    """Recopie l'alias production dans MLflow ; un échec n'annule rien (la table fait foi)."""
+    if not settings.mlflow_tracking_uri:
+        print("MLflow non configuré : alias production non recopié (la table fait foi)")
+        return
+    import mlflow
+
+    from gazette.registre import copier_dans_mlflow
+
+    mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+    try:
+        numero = copier_dans_mlflow(conn, mlflow.MlflowClient())
+    except Exception as exc:
+        print(f"attention : alias production non recopié dans MLflow ({exc})")
+        return
+    if numero is None:
+        print("MLflow : pas encore de run accepté pour cette version (alias posé au prochain)")
+    else:
+        print(f"MLflow : alias production → gazette-themes-bertopic v{numero}")
+
+
+def _changer_version(settings: Settings, version: int | None, par: str, raison: str | None) -> None:
+    """version=None : retour arrière ; sinon promotion de cette version."""
+    from gazette.registre import RegistreErreur, promouvoir, retour_arriere
+
+    with psycopg.connect(settings.database_url) as conn:
+        try:
+            if version is None:
+                v = retour_arriere(conn, par, raison)
+            else:
+                v = promouvoir(conn, version, par, raison)
+        except RegistreErreur as exc:
+            sys.exit(str(exc))
+        conn.commit()
+        print(f"version {v.version} en service ({v.origine}, empreinte {v.empreinte[:12]})")
+        print("elle sera utilisée au prochain run (gazette regrouper pour relancer maintenant)")
+        _copier_alias(settings, conn)
+
+
+def _versions(settings: Settings) -> None:
+    with psycopg.connect(settings.database_url) as conn:
+        versions = lister_versions(conn)
+        historique = historique_recent(conn)
+    if not versions:
+        sys.exit("registre vide : la première version est enregistrée au premier regroupement")
+    print(f"{'n°':>3}  {'statut':<10} {'promue le':<17} {'par':<14} {'origine':<16} empreinte")
+    for v in versions:
+        print(
+            f"{v.version:>3}  {v.statut:<10} {format_date(v.promue_le):<17} "
+            f"{v.par_qui or '-':<14} {v.origine:<16} {v.empreinte[:12]}"
+        )
+    print("\nhistorique (le plus récent d'abord) :")
+    for h in historique:
+        raison = f" — {h['raison']}" if h["raison"] else ""
+        print(
+            f"  {format_date(h['le'])}  v{h['version']} {h['de_statut'] or '-'} → {h['a_statut']}"
+            f" ({h['action']}, {h['par_qui']}){raison}"
+        )
+
+
+def _relire(settings: Settings, jour: date | None, par: str) -> None:
+    """Relecture humaine de l'échantillon du run du jour (interactif)."""
+    from gazette.evaluation import charger_evaluation
+    from gazette.relecture import bilan, insuffisante, poser_questions
+
+    config = charger_evaluation(settings.evaluation_path)
+    with psycopg.connect(settings.database_url) as conn:
+        resultat = themes_du_jour(conn, jour)
+        if resultat is None:
+            sys.exit("aucun regroupement en base" + (f" pour le {jour:%d/%m/%Y}" if jour else ""))
+        run_id = resultat[0]["run_id"]
+        if not evaluation_existe(conn, run_id):
+            sys.exit(f"le run {run_id} date d'avant le TD 6 (pas de verdict) : gazette regrouper")
+        echantillon = echantillon_relecture(conn, run_id, config.taille_echantillon)
+        print(f"run {run_id} du {resultat[0]['jour']:%d/%m/%Y} : {len(echantillon)} articles")
+        lignes = poser_questions(echantillon, input, print)
+        enregistrer_relectures(conn, run_id, lignes, par)
+        bien, tranchees = bilan([r for _, _, r in lignes])
+        resume = f"relecture : {bien}/{tranchees} bien placés"
+        revue = insuffisante(bien, tranchees, config.bien_places_min, config.taille_echantillon)
+        if revue:
+            marquer_revue(conn, run_id, resume)
+        conn.commit()
+    print(f"\n{resume}" + (" → run passé en « revue »" if revue else ""))
+    if settings.mlflow_tracking_uri:
+        import mlflow
+
+        mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+        client = mlflow.MlflowClient()
+        try:
+            client.log_metric(run_id, "relecture_bien_places", bien)
+            client.set_tag(run_id, "relu_par", par)
+            if revue:
+                client.set_tag(run_id, "verdict", "revue")
+        except Exception as exc:
+            print(f"attention : relecture non recopiée dans MLflow ({exc})")
+
+
+def _evaluer(chemin: Path, config_path: Path, evaluation_path: Path) -> None:
+    """La CI : les réglages de la PR sur l'instantané. Sortie 0 accepte/revue, 1 recale, 2 erreur.
+
+    Sans base ni MLflow : tout est dans les fichiers.
+    """
+    from gazette.clustering import charger_config
+    from gazette.evaluation import charger_evaluation
+    from gazette.instantane import evaluer_instantane, lire_instantane, resume_markdown
+
+    try:
+        inst = lire_instantane(chemin)
+        mesures, verdict = evaluer_instantane(
+            inst, charger_config(config_path), charger_evaluation(evaluation_path)
+        )
+    except (OSError, ValueError) as exc:
+        print(f"évaluation impossible : {exc}", file=sys.stderr)
+        sys.exit(2)
+    age = (datetime.now(UTC).date() - inst.jour).days
+    if age > 3:
+        print(f"attention : instantané du {inst.jour:%d/%m/%Y} ({age} jours) ; gazette instantane")
+    print(f"instantané du {inst.jour:%d/%m/%Y} : {len(inst.ids)} articles")
+    for nom, valeur in mesures.items():
+        print(f"  {nom:<22} {valeur:g}")
+    print(f"verdict : {verdict.statut}")
+    for raison in verdict.raisons:
+        print(f"  - {raison}")
+    resume = os.environ.get("GITHUB_STEP_SUMMARY")
+    if resume:
+        with open(resume, "a", encoding="utf-8") as fichier:
+            fichier.write(resume_markdown(inst, mesures, verdict))
+    sys.exit(1 if verdict.statut == "recale" else 0)
+
+
+def _instantane(settings: Settings, fin: datetime, sortie: Path) -> None:
+    """Exporte les vecteurs de la fenêtre qui finit à `fin` (version en service) : la CI s'en
+    sert pour évaluer une PR de réglages. Les vecteurs absents du cache sont calculés."""
+    from gazette.clustering import config_depuis_octets
+    from gazette.db import CacheBase, articles_fenetre
+    from gazette.instantane import Instantane, ecrire_instantane
+    from gazette.registre import RegistreErreur, version_en_service
+    from gazette.vecteurs import encodeur_st, vectoriser
+
+    with psycopg.connect(settings.database_url) as conn:
+        try:
+            version = version_en_service(conn)
+        except RegistreErreur as exc:
+            sys.exit(f"{exc} (lancez d'abord gazette regrouper)")
+        config = config_depuis_octets(version.yaml.encode("utf-8"))
+        articles = articles_fenetre(conn, fin - timedelta(hours=config.fenetre_heures), fin)
+        if not articles:
+            sys.exit("aucun article dans la fenêtre : rien à exporter")
+        textes = {a.id: a.texte for a in articles}
+        encodeur = encodeur_st(config.modele_nom, config.modele_revision)
+        vecteurs, calcules = vectoriser(textes, CacheBase(conn), encodeur, config.modele)
+        conn.commit()
+    ids = sorted(vecteurs)
+    inst = Instantane(jour_paris(fin), ids, np.vstack([vecteurs[i] for i in ids]), config.modele)
+    ecrire_instantane(sortie, inst)
+    print(
+        f"{sortie} : {len(ids)} articles du {inst.jour:%d/%m/%Y} ({calcules} vecteurs calculés),"
+        f" {sortie.stat().st_size // 1024} Ko, version {version.version}"
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="gazette")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("migrate", help="mettre la base à jour (migrations Alembic)")
@@ -125,7 +301,26 @@ def main() -> None:
     )
     themes = sub.add_parser("themes", help="les thèmes du jour et le run qui les a produits")
     themes.add_argument("jour", nargs="?", type=date.fromisoformat, help="AAAA-MM-JJ")
-    args = parser.parse_args()
+    sub.add_parser("versions", help="le registre : versions, statuts, historique (TD 6)")
+    promo = sub.add_parser("promouvoir", help="mettre une version connue en service")
+    promo.add_argument("version", type=int)
+    retour = sub.add_parser("retour-arriere", help="remettre en service la version précédente")
+    for p in (promo, retour):
+        p.add_argument("--par", default=_par_defaut(), help="qui décide (défaut : $USER)")
+        p.add_argument("--raison", help="pourquoi (écrit dans l'historique)")
+    relire = sub.add_parser("relire", help="juger à la main un échantillon du run du jour")
+    relire.add_argument("jour", nargs="?", type=date.fromisoformat, help="AAAA-MM-JJ")
+    relire.add_argument("--par", default=_par_defaut())
+    evaluer = sub.add_parser("evaluer", help="juger des réglages sur l'instantané (CI)")
+    evaluer.add_argument("--instantane", type=Path, default=Path("evaluation/instantane.npz"))
+    evaluer.add_argument("--config", type=Path, default=Path("config/clustering.yaml"))
+    evaluer.add_argument("--evaluation", type=Path, default=Path("config/evaluation.yaml"))
+    instantane = sub.add_parser("instantane", help="exporter les vecteurs d'hier pour la CI")
+    instantane.add_argument(
+        "--fin", type=datetime.fromisoformat, help="fin de la fenêtre (défaut : maintenant)"
+    )
+    instantane.add_argument("--sortie", type=Path, default=Path("evaluation/instantane.npz"))
+    args = parser.parse_args(argv)
     settings = Settings.from_env()
 
     if args.command == "migrate":
@@ -178,6 +373,19 @@ def main() -> None:
         _regrouper(settings)
     elif args.command == "themes":
         _afficher_themes(settings, args.jour)
+    elif args.command == "versions":
+        _versions(settings)
+    elif args.command == "promouvoir":
+        _changer_version(settings, args.version, args.par, args.raison)
+    elif args.command == "retour-arriere":
+        _changer_version(settings, None, args.par, args.raison)
+    elif args.command == "relire":
+        _relire(settings, args.jour, args.par)
+    elif args.command == "evaluer":
+        _evaluer(args.instantane, args.config, args.evaluation)
+    elif args.command == "instantane":
+        fin = args.fin or datetime.now(UTC)
+        _instantane(settings, fin if fin.tzinfo else fin.replace(tzinfo=UTC), args.sortie)
 
 
 if __name__ == "__main__":

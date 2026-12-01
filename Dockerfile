@@ -56,6 +56,7 @@ ENV PATH=/app/.venv/bin:$PATH \
     DATA_DIR=/app/data \
     RAPPORTS_DIR=/app/rapports \
     CLUSTERING_PATH=/app/config/clustering.yaml \
+    EVALUATION_PATH=/app/config/evaluation.yaml \
     HF_HOME=/app/modeles \
     NUMBA_CACHE_DIR=/app/modeles/numba \
     MLFLOW_DISABLE_AGENT_HINT=1 \

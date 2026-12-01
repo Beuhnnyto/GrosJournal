@@ -1,4 +1,4 @@
-# Dictionnaire des données (TD 3 et TD 4)
+# Dictionnaire des données (TD 3 à TD 6)
 
 Au TD 3, on stocke ce que les flux publient, sans trier : les **articles bruts**, en fichiers, et la
 table **`sources`**, dans PostgreSQL. Au TD 4, chaque passage trie le brut : ce qu'on garde va dans
@@ -157,10 +157,11 @@ rejets les plus fréquents, état des contrôles. Le dossier `rapports/` n'est p
 ## 9. Contrat de données
 
 Ce que la gazette promet à ceux qui utilisent ses données (le TD 5, l'édition du TD 6).
-Les tables des thèmes (TD 5) sont décrites aux § 10 à 13.
+Les tables des thèmes (TD 5) sont décrites aux § 10 à 13, celles de l'évaluation et du
+registre (TD 6) aux § 14 à 17.
 
-**Schéma.** `articles_propres`, `rejets` et `controles` comme décrits aux § 5 à 7, et les tables
-des thèmes aux § 10 à 13, versionnés par Alembic (`0005`). Un changement de schéma passe par une nouvelle migration, jamais par une
+**Schéma.** `articles_propres`, `rejets` et `controles` comme décrits aux § 5 à 7, les tables
+des thèmes aux § 10 à 13 et du registre aux § 14 à 17, versionnés par Alembic (`0006`). Un changement de schéma passe par une nouvelle migration, jamais par une
 modification à la main.
 
 **Fraîcheur.** Un article publié dans un flux est dans `articles_propres` au plus tard **30 min**
@@ -180,6 +181,8 @@ passages en retard.
 | `articles_propres` | 1 an | à purger (pas encore automatique) |
 | `embeddings`, `articles_themes` | comme leur article | partent avec lui (`ON DELETE CASCADE`) |
 | `regroupements`, `themes` | 1 an | à purger (pas encore automatique) ; supprimer un run supprime ses thèmes |
+| `evaluations`, `relectures` | 1 an | à purger (pas encore automatique) ; supprimer une évaluation supprime ses relectures |
+| `versions_modele`, `historique_versions` | toujours | jamais purgées : c'est l'historique de ce qui a tourné |
 | runs MLflow (volume `mlflow`) | 1 an | à purger (pas encore automatique) |
 | rapports de qualité | 1 an | à purger (pas encore automatique) |
 | éditions (TD 6) | 1 mois en ligne | puis déplacées vers un stockage froid (archive compressée hors du serveur web), supprimées à 1 an. Écrit maintenant, appliqué quand les éditions existeront. |
@@ -233,9 +236,11 @@ Un run de regroupement par ligne, avec le même identifiant que dans MLflow.
 | `hash_entree` | `text` | sha256 des articles (triés par id) : deux runs de même hash ont vu les mêmes données |
 | `nb_themes`, `part_bruit` | `integer`, `real` | les deux métriques les plus regardées (les autres sont dans MLflow) |
 | `version_modele` | `text`, NULL possible | version de `gazette-themes-bertopic` au registre MLflow (migration `0005`) |
+| `version` | `integer` → `versions_modele`, NULL possible | version des réglages qui a produit le run (migration `0006` ; NULL avant le TD 6) |
 | `cree_le` | `timestamptz` | quand le run a été enregistré |
 
-**Les thèmes du jour** = ceux du run le plus récent de ce `jour`.
+**Les thèmes du jour** = ceux du run le plus récent de ce `jour`. Depuis le TD 6, un run
+`recale` n'a **pas** de ligne ici (ses thèmes ne sont pas écrits) : il est dans `evaluations`.
 
 ## 12. Table `themes` (TD 5)
 
@@ -258,3 +263,62 @@ Tous les articles vus par un run, **bruit compris**.
 | `article_id` | `text` → `articles_propres` | |
 | `theme_id` | `integer` → `themes`, ou `NULL` | `NULL` = bruit (l'article n'entre dans aucun thème) |
 | `probabilite` | `real` | confiance de HDBSCAN dans ce rattachement (0 pour le bruit) |
+
+## 14. Table `versions_modele` (TD 6)
+
+Le registre : une version = un `clustering.yaml` (paramètres + modèle de vecteurs). Migration
+`0006_evaluation_registre`. **Une seule** ligne `production` (index unique partiel).
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `version` | `serial`, clé primaire | numéro de version (1, 2, …) |
+| `empreinte` | `text`, unique | sha256 du YAML : deux YAML identiques = une seule version |
+| `parametres` | `jsonb` | le YAML analysé (ce que le pipeline utilise) |
+| `yaml` | `text` | le fichier tel quel (commentaires compris) |
+| `statut` | `text` | `candidat`, `production` ou `retiree` |
+| `origine` | `text` | `main@<sha>` (serveur), `fichier local` (développement) |
+| `commit`, `auteur` | `text`, NULL possible | le commit de `main` qui l'a apportée et son auteur |
+| `cree_le` | `timestamptz` | quand elle a été vue la première fois |
+| `promue_le`, `par_qui` | `timestamptz`, `text` | dernière mise en service, et par qui |
+
+## 15. Table `historique_versions` (TD 6)
+
+Chaque changement de statut, dans l'ordre (`id`).
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `id` | `serial`, clé primaire | ordre des changements |
+| `version` | `integer` → `versions_modele` | |
+| `de_statut`, `a_statut` | `text` | avant → après |
+| `action` | `text` | `enregistree`, `promue`, `retour_arriere`, `retiree` |
+| `par_qui`, `raison` | `text` | qui, et pourquoi (`--raison`) |
+| `le` | `timestamptz` | quand |
+
+## 16. Table `evaluations` (TD 6)
+
+Une ligne par run évalué, **recalés compris**.
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `run_id` | `text`, clé primaire | identifiant du run MLflow |
+| `jour` | `date` | date de Paris (index) ; `max(jour)` = le dernier jour qui a eu son run |
+| `version` | `integer` → `versions_modele` | les réglages utilisés |
+| `verdict` | `text` | `accepte`, `revue` ou `recale` |
+| `raisons` | `text[]` | lisibles : « part_bruit 0.52 > 0.40 », « alerte : … », « relecture : 4/10 bien placés » |
+| `alertes` | `text[]` | codes comparés d'un jour à l'autre (dérive) : `part_bruit`, `silhouette`, `ecart_nb_themes`… |
+| `metriques` | `jsonb` | toutes les métriques du run |
+| `evaluation_empreinte` | `text` | sha256 de `evaluation.yaml` au moment du verdict |
+| `cree_le` | `timestamptz` | `clock_timestamp()` : départage deux runs du même jour |
+
+## 17. Table `relectures` (TD 6)
+
+Les réponses de `gazette relire`.
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `id` | `serial`, clé primaire | |
+| `run_id` | `text` → `evaluations` | le run relu (supprimé avec lui) |
+| `article_id` | `text` | l'article montré |
+| `theme_id` | `integer`, NULL possible | son thème au moment de la relecture (NULL = bruit) |
+| `reponse` | `text` | `o` (bien placé), `n`, `?` (je ne sais pas) |
+| `par_qui`, `relu_le` | `text`, `timestamptz` | qui a relu, et quand |

@@ -5,6 +5,7 @@ rapport.py).
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
@@ -13,8 +14,10 @@ import psycopg
 from alembic import command
 from alembic.config import Config
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from gazette.collect import EtatSource
+from gazette.evaluation import JourEvalue, Verdict
 from gazette.normalisation import mots_titre
 from gazette.sources import Source
 from gazette.themes import ArticleFenetre, RunTermine
@@ -299,17 +302,20 @@ def prendre_verrou_regroupement(conn: psycopg.Connection) -> bool:
 
 
 def jour_dernier_regroupement(conn: psycopg.Connection) -> date | None:
-    return conn.execute("SELECT max(jour) FROM regroupements").fetchone()[0]
+    """Le dernier jour qui a eu son run, recalé compris (TD 6 : la table evaluations)."""
+    return conn.execute("SELECT max(jour) FROM evaluations").fetchone()[0]
 
 
-def enregistrer_regroupement(conn: psycopg.Connection, run: RunTermine) -> None:
+def enregistrer_regroupement(
+    conn: psycopg.Connection, run: RunTermine, version: int | None = None
+) -> None:
     """Le run, ses thèmes et ses affectations, en une seule transaction."""
     r, m = run.regroupement, run.metriques
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             "INSERT INTO regroupements (run_id, jour, fenetre_debut, fenetre_fin, nb_articles,"
-            " hash_entree, nb_themes, part_bruit, version_modele)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            " hash_entree, nb_themes, part_bruit, version_modele, version)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (
                 run.run_id,
                 run.jour,
@@ -320,6 +326,7 @@ def enregistrer_regroupement(conn: psycopg.Connection, run: RunTermine) -> None:
                 int(m["nb_themes"]),
                 m["part_bruit"],
                 run.version_modele,
+                version,
             ),
         )
         ids: dict[int, int] = {}
@@ -358,3 +365,213 @@ def themes_du_jour(
             (run["run_id"],),
         )
         return run, cur.fetchall()
+
+
+# --- TD 6 : registre des versions, évaluations, relectures -------------------------------------
+
+
+@dataclass(frozen=True)
+class VersionModele:
+    version: int
+    empreinte: str
+    parametres: dict[str, Any]
+    yaml: str
+    statut: str  # candidat | production | retiree
+    origine: str
+    commit: str | None
+    auteur: str | None
+    promue_le: datetime | None
+    par_qui: str | None
+
+
+COLONNES_VERSION = (
+    "version, empreinte, parametres, yaml, statut, origine, commit, auteur, promue_le, par_qui"
+)
+
+
+def _versions(conn: psycopg.Connection, where: str, params: tuple = ()) -> list[VersionModele]:
+    cur = conn.execute(f"SELECT {COLONNES_VERSION} FROM versions_modele {where}", params)
+    return [VersionModele(*ligne) for ligne in cur.fetchall()]
+
+
+def inserer_version(
+    conn: psycopg.Connection,
+    empreinte: str,
+    parametres: dict[str, Any],
+    yaml: str,
+    origine: str,
+    commit: str | None,
+    auteur: str | None,
+) -> int:
+    """Une nouvelle version, au statut candidat. Renvoie son numéro."""
+    return conn.execute(
+        "INSERT INTO versions_modele (empreinte, parametres, yaml, statut, origine, commit, auteur)"
+        " VALUES (%s, %s, %s, 'candidat', %s, %s, %s) RETURNING version",
+        (empreinte, Jsonb(parametres), yaml, origine, commit, auteur),
+    ).fetchone()[0]
+
+
+def version_par_empreinte(conn: psycopg.Connection, empreinte: str) -> VersionModele | None:
+    trouvees = _versions(conn, "WHERE empreinte = %s", (empreinte,))
+    return trouvees[0] if trouvees else None
+
+
+def version_par_numero(conn: psycopg.Connection, version: int) -> VersionModele | None:
+    trouvees = _versions(conn, "WHERE version = %s", (version,))
+    return trouvees[0] if trouvees else None
+
+
+def version_production(conn: psycopg.Connection) -> VersionModele | None:
+    """La version en service : celle que le pipeline utilise au prochain run."""
+    trouvees = _versions(conn, "WHERE statut = 'production'")
+    return trouvees[0] if trouvees else None
+
+
+def lister_versions(conn: psycopg.Connection) -> list[VersionModele]:
+    return _versions(conn, "ORDER BY version")
+
+
+def changer_statut(
+    conn: psycopg.Connection,
+    version: int,
+    a_statut: str,
+    action: str,
+    par_qui: str,
+    raison: str | None,
+) -> None:
+    """Change le statut d'une version et l'écrit dans l'historique (date, auteur, raison).
+
+    Pas de transaction ici : registre.py en ouvre une autour de plusieurs changements.
+    """
+    de_statut = conn.execute(
+        "SELECT statut FROM versions_modele WHERE version = %s", (version,)
+    ).fetchone()[0]
+    if a_statut == "production":
+        conn.execute(
+            "UPDATE versions_modele SET statut = %s, promue_le = now(), par_qui = %s"
+            " WHERE version = %s",
+            (a_statut, par_qui, version),
+        )
+    else:
+        conn.execute(
+            "UPDATE versions_modele SET statut = %s WHERE version = %s", (a_statut, version)
+        )
+    conn.execute(
+        "INSERT INTO historique_versions (version, de_statut, a_statut, action, par_qui, raison)"
+        " VALUES (%s, %s, %s, %s, %s, %s)",
+        (version, de_statut, a_statut, action, par_qui, raison),
+    )
+
+
+def historique_recent(conn: psycopg.Connection, n: int = 10) -> list[dict[str, Any]]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT version, de_statut, a_statut, action, par_qui, raison, le"
+            " FROM historique_versions ORDER BY id DESC LIMIT %s",
+            (n,),
+        )
+        return cur.fetchall()
+
+
+def versions_promues(conn: psycopg.Connection) -> list[int]:
+    """Les versions passées en production, la plus récente d'abord (chacune une fois)."""
+    lignes = conn.execute(
+        "SELECT version FROM historique_versions WHERE a_statut = 'production' ORDER BY id DESC"
+    ).fetchall()
+    vues: list[int] = []
+    for (version,) in lignes:
+        if version not in vues:
+            vues.append(version)
+    return vues
+
+
+def enregistrer_evaluation(
+    conn: psycopg.Connection,
+    run_id: str,
+    jour: date,
+    version: int | None,
+    verdict: Verdict,
+    metriques: dict[str, float],
+    evaluation_empreinte: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO evaluations (run_id, jour, version, verdict, raisons, alertes, metriques,"
+        " evaluation_empreinte) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            run_id,
+            jour,
+            version,
+            verdict.statut,
+            list(verdict.raisons),
+            list(verdict.alertes),
+            Jsonb(metriques),
+            evaluation_empreinte,
+        ),
+    )
+
+
+def jours_evalues(conn: psycopg.Connection, avant: date, n: int) -> list[JourEvalue]:
+    """Les `n` derniers jours évalués avant `avant`, le plus récent d'abord ; pour chaque jour,
+    le run le plus récent (un `gazette regrouper` du jour même remplace le précédent)."""
+    cur = conn.execute(
+        "SELECT DISTINCT ON (jour) jour, verdict, alertes, metriques FROM evaluations"
+        " WHERE jour < %s ORDER BY jour DESC, cree_le DESC LIMIT %s",
+        (avant, n),
+    )
+    return [JourEvalue(j, v, tuple(a), dict(m)) for j, v, a, m in cur.fetchall()]
+
+
+def marquer_revue(conn: psycopg.Connection, run_id: str, raison: str) -> None:
+    """Passe un run en « revue » (relecture humaine insuffisante), raison ajoutée."""
+    conn.execute(
+        "UPDATE evaluations SET verdict = 'revue', raisons = array_append(raisons, %s)"
+        " WHERE run_id = %s",
+        (raison, run_id),
+    )
+
+
+def enregistrer_relectures(
+    conn: psycopg.Connection,
+    run_id: str,
+    lignes: list[tuple[str, int | None, str]],
+    par_qui: str,
+) -> None:
+    """Les réponses d'une relecture : (article_id, theme_id ou None, « o » | « n » | « ? »)."""
+    with conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO relectures (run_id, article_id, theme_id, reponse, par_qui)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            [(run_id, a, th, r, par_qui) for a, th, r in lignes],
+        )
+
+
+def dernier_run_accepte(conn: psycopg.Connection, version: int) -> str | None:
+    """Le run le plus récent de cette version dont les thèmes ont été écrits (accepte ou revue)."""
+    ligne = conn.execute(
+        "SELECT run_id FROM evaluations WHERE version = %s AND verdict <> 'recale'"
+        " ORDER BY cree_le DESC LIMIT 1",
+        (version,),
+    ).fetchone()
+    return ligne[0] if ligne else None
+
+
+def evaluation_existe(conn: psycopg.Connection, run_id: str) -> bool:
+    """Faux pour un run d'avant le TD 6 (pas de verdict, donc pas de relecture possible)."""
+    return (
+        conn.execute("SELECT 1 FROM evaluations WHERE run_id = %s", (run_id,)).fetchone()
+        is not None
+    )
+
+
+def echantillon_relecture(conn: psycopg.Connection, run_id: str, n: int) -> list[dict[str, Any]]:
+    """`n` articles du run, tirés au hasard mais toujours les mêmes pour ce run (md5 du run_id) :
+    deux personnes qui relisent le même jour voient le même échantillon."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT a.article_id, a.theme_id, p.titre, p.source, t.nom"
+            " FROM articles_themes a JOIN articles_propres p ON p.id = a.article_id"
+            " LEFT JOIN themes t ON t.id = a.theme_id"
+            " WHERE a.run_id = %s ORDER BY md5(%s || a.article_id) LIMIT %s",
+            (run_id, run_id, n),
+        )
+        return cur.fetchall()

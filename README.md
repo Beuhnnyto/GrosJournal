@@ -87,6 +87,26 @@ docker compose exec worker gazette regrouper   # forcer un run maintenant (flow 
 
 Le premier run télécharge le modèle de vecteurs (environ 470 Mo, gardé dans le volume `modeles`).
 
+### Évaluation et versions du modèle (TD 6)
+
+Chaque run reçoit un verdict (`accepte`, `revue`, `recale`) d'après les seuils de
+`config/evaluation.yaml` ; un run recalé n'écrit pas ses thèmes. Le pipeline lit ses réglages dans
+le registre (table `versions_modele`) : une nouvelle version de `config/clustering.yaml` passe par
+une PR, la CI la juge sur un instantané de vecteurs, et le merge la met en service. Détails :
+[docs/mlops.md](docs/mlops.md) § 9 à 13 ; fiche : [docs/fiche-modele.md](docs/fiche-modele.md).
+
+```bash
+docker compose exec worker gazette versions                      # version en service et historique
+docker compose exec worker gazette retour-arriere --raison "…"   # remettre la version précédente
+docker compose exec worker gazette promouvoir 2 --raison "…"     # mettre une version précise en service
+docker compose exec -it worker gazette relire                    # relire 10 articles du run du jour
+docker compose exec worker gazette instantane                    # exporter les vecteurs d'hier (pour une PR de réglages)
+uv run gazette evaluer                                           # juger config/clustering.yaml sur l'instantané (comme la CI)
+```
+
+Sur le serveur, `CONFIG_DEPUIS=github:Beuhnnyto/GrosJournal@main` dans `.env` fait lire les
+réglages sur `main` (vide = le fichier local).
+
 Le schéma de la base évolue par migrations Alembic (`src/gazette/migrations/versions/`),
 appliquées au démarrage du worker ou à la main : `docker compose exec worker gazette migrate`.
 Créer une migration : `uv run alembic revision -m "ce qu'elle fait"`.
@@ -120,14 +140,18 @@ src/gazette/   sources.py (lecture de sources.csv) · fetch.py (téléchargement
                qualite.py (tri d'un passage, purge) · controles.py · alerte.py (Discord)
                rapport.py (rapport de qualité)
                clustering.py (réglages) · vecteurs.py (vecteurs, cache) · themes.py (BERTopic)
-               suivi.py (MLflow) · modele_themes.py (registre) · regroupement.py (un run)
+               suivi.py (MLflow) · modele_themes.py (registre MLflow) · regroupement.py (un run)
+               evaluation.py (seuils, verdict) · registre.py (versions, promotion, retour arrière)
+               instantane.py (vecteurs pour la CI) · relecture.py (relecture humaine)
                migrations/ (Alembic) · flows.py (flow Prefect) · cli.py (commande `gazette`)
 tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés ;
                tests/serveur.py = serveur HTTP local (tests « source en panne », « deux passages »)
 regles.toml    règles d'exclusion et seuils des contrôles (monté dans le worker)
 config/        clustering.yaml : réglages du regroupement en thèmes (monté dans le worker)
+               evaluation.yaml : seuils du verdict de chaque run (TD 6)
+evaluation/    instantane.npz : vecteurs d'une journée, sans texte, pour le job CI `evaluer`
 infra/         init Postgres
-docs/          cadrage, CI/CD, données, qualité, MLOps
+docs/          cadrage, CI/CD, données, qualité, MLOps, fiche modèle
 bin/           dev, test
 ```
 

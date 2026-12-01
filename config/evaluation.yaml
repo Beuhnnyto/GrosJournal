@@ -1,0 +1,24 @@
+# Évaluation de chaque run de regroupement en thèmes (TD 6). Seuils proposés le 01/12/2026 d'après
+# nos quatre premiers runs (330 à 539 articles, 25 à 47 thèmes, 12 à 14 % de bruit, plus gros
+# thème ≈ 10 % des articles classés, silhouette 0,16) ; à confirmer en équipe. Chaque run MLflow
+# enregistre ce fichier tel qu'il était, avec son empreinte. Voir docs/mlops.md.
+
+recale:                         # un seul seuil franchi → « recale » : thèmes NON écrits en base
+  part_bruit_max: 0.40          # 80 % de bruit serait absurde ; nous sommes à 12–14 %
+  part_plus_gros_theme_max: 0.25  # un thème qui avale un quart des articles classés = fourre-tout
+  nb_themes_min: 5              # moins de 5 thèmes pour une journée de presse : regroupement raté
+  silhouette_min: 0.0           # négatif : les articles sont plus près d'un autre thème que du leur
+
+alerte:                         # plus stricts que « recale » : franchis un jour, rien ; voir derive
+  part_bruit_max: 0.25
+  part_plus_gros_theme_max: 0.15
+  silhouette_min: 0.08
+
+derive:                         # la presse change de sujets chaque jour : on surveille la tendance
+  jours_consecutifs: 2          # une même alerte sur 2 runs d'affilée (jours différents) → « revue »
+  ecart_relatif_max: 0.5        # nb_themes ou taille_mediane à plus de 50 % de leur médiane…
+  historique_jours: 7           # …sur les 7 derniers jours non recalés (au moins 3) → alerte
+
+relecture:                      # gazette relire : un humain juge un échantillon d'articles
+  taille_echantillon: 10        # articles tirés au hasard dans le run du jour
+  bien_places_min: 6            # moins de 6 bien placés (sur les réponses o/n) → « revue »
