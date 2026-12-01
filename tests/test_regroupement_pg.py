@@ -95,7 +95,11 @@ def test_synchro_github_en_panne(base, pg, monkeypatch, caplog):
     monkeypatch.setattr(regroupement, "lire_main", en_panne)
     serveur = replace(base, config_depuis="github:a/b@main")
     with caplog.at_level(logging.WARNING, logger="gazette.regroupement"):
-        run, _ = regrouper_depuis_base(serveur, CONFIG_EVAL, MAINTENANT + timedelta(days=1), "test")
+        # une heure plus tard : les articles (publiés à MAINTENANT - 1 h) restent dans la fenêtre
+        run, _ = regrouper_depuis_base(
+            serveur, CONFIG_EVAL, MAINTENANT + timedelta(hours=1), "test"
+        )
 
+    assert run is not None
     assert run.version == 1  # on continue avec la version en service
     assert "GitHub a répondu 403" in caplog.text
