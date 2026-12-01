@@ -111,5 +111,5 @@ def test_copier_dans_mlflow(pg, mlflow_local):
 
     assert copier_dans_mlflow(pg, client) == "1"
     version = client.get_model_version_by_alias(NOM_MODELE, "production")
-    assert version.version == "1"
+    assert str(version.version) == "1"  # texte via le serveur, entier en stockage local
     assert version.tags["version_config"] == str(v1.version)

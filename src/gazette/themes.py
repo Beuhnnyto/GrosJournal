@@ -9,7 +9,7 @@ Pas de Prefect, pas de base, pas de MLflow ici : regroupement.py assemble le tou
 
 import hashlib
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
@@ -31,8 +31,21 @@ MOTS_VIDES_THEMES = sorted(MOTS_VIDES | {
     "chez", "sous", "vers", "encore", "aussi", "tres", "bien", "moins", "selon", "pourquoi",
     "comment", "quoi", "quand", "ans", "an", "aujourd", "hui", "video", "videos", "photo",
     "photos", "direct", "info", "infos", "nouveau", "nouvelle", "premier", "premiere",
+} | {
+    # TD 6 : mots qui ne disent jamais le sujet, mais remontaient en tête des noms
+    # (« novembre · deux · famille », « matin · toulouse · pres ») : mois, nombres en lettres,
+    # mots du temps qui passe. Les nombres en chiffres sont écartés par TOKENS_SANS_CHIFFRES.
+    "janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout", "septembre",
+    "octobre", "novembre", "decembre",
+    "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze", "douze",
+    "quinze", "vingt", "trente", "cent", "cents", "mille", "million", "millions", "milliard",
+    "milliards", "deuxieme", "troisieme", "dernier", "derniere", "derniers", "dernieres",
+    "matin", "soir", "nuit", "hier", "demain", "jour", "jours", "semaine", "semaines", "mois",
+    "annee", "annees", "heure", "heures", "minutes", "week", "end", "pres", "lors", "fois",
 })
 # fmt: on
+# un mot = au moins deux lettres et aucun chiffre : « 1er », « 2027 », « 91 511 » ne nomment rien
+TOKENS_SANS_CHIFFRES = r"(?u)\b[^\W\d_]{2,}\b"
 BRUIT = -1  # numéro BERTopic des articles qui n'entrent dans aucun thème
 
 
@@ -46,10 +59,15 @@ class ArticleFenetre:
 
 @dataclass(frozen=True)
 class Theme:
-    numero: int  # numéro BERTopic : 0 = le plus gros thème
+    numero: int  # numéro BERTopic : 0 = le plus gros thème ; 1000 et plus : arbre des faits divers
     nom: str
     mots_cles: tuple[str, ...]
     taille: int
+    # « sujet » (BERTopic) ; arbre des faits divers : « faits_divers » (la racine),
+    # « departement », « autres » (départements sous le minimum, lieux inconnus)
+    type: str = "sujet"
+    parent: int | None = None  # numéro du thème parent (arbre des faits divers)
+    departement: str | None = None  # code (« 31 »)
 
 
 @dataclass(frozen=True)
@@ -78,6 +96,9 @@ class RunTermine:
     version_modele: str  # version de gazette-themes-bertopic au registre MLflow
     version: int | None = None  # version des paramètres (registre versions_modele, TD 6)
     verdict: Verdict | None = None  # posé par regrouper_depuis_base après l'évaluation (TD 6)
+    # l'arbre Faits divers > département, et le nœud de chaque fait divers
+    themes_faits_divers: list[Theme] = field(default_factory=list)
+    affectations_faits_divers: list[Affectation] = field(default_factory=list)
 
 
 def hash_entree(articles: list[ArticleFenetre]) -> str:
@@ -97,7 +118,7 @@ def regrouper(
     from sklearn.feature_extraction.text import CountVectorizer
 
     ordre = sorted(articles, key=lambda a: a.id)  # à entrée égale, ordre égal
-    umap_model, hdbscan_model = composants(config)
+    umap_model, hdbscan_model = composants(config, len(ordre))
     modele = BERTopic(
         embedding_model=None,  # les vecteurs sont fournis (et mis en cache) par vecteurs.py
         # « english » (le défaut) supprimerait tout caractère non ASCII avant le nommage :
@@ -109,6 +130,7 @@ def regrouper(
             lowercase=True,
             strip_accents="unicode",
             stop_words=MOTS_VIDES_THEMES,
+            token_pattern=TOKENS_SANS_CHIFFRES,
             ngram_range=(1, config.ngram_max),
         ),
         top_n_words=config.mots_cles,
@@ -123,16 +145,23 @@ def regrouper(
     return Regroupement(themes=themes, affectations=affectations, modele=modele)
 
 
-def composants(config: ConfigRegroupement) -> tuple[Any, Any]:
+def composants(config: ConfigRegroupement, nb_articles: int) -> tuple[Any, Any]:
     """UMAP et HDBSCAN réglés d'après la config : ceux que BERTopic utilise, et ceux que la CI
-    applique seule aux vecteurs d'un instantané (gazette evaluer). Mêmes objets = mêmes groupes."""
+    applique seule aux vecteurs d'un instantané (gazette evaluer). Mêmes objets = mêmes groupes.
+    `nb_articles` : la taille minimale d'un thème en dépend (min_cluster_fraction)."""
     from hdbscan import HDBSCAN
     from umap import UMAP
 
     return (
         # n_jobs=1 : de toute façon imposé par UMAP dès qu'il y a une graine
         UMAP(**config.umap, n_jobs=1),
-        HDBSCAN(**config.hdbscan, metric="euclidean", prediction_data=True),
+        HDBSCAN(
+            # la taille minimale suit le volume du jour (clustering.yaml : min_cluster_fraction)
+            min_cluster_size=config.taille_min_theme(nb_articles),
+            min_samples=config.hdbscan["min_samples"],
+            metric="euclidean",
+            prediction_data=True,
+        ),
     )
 
 
@@ -141,7 +170,7 @@ def grouper(vecteurs: np.ndarray, config: ConfigRegroupement) -> list[int]:
 
     Les numéros diffèrent de ceux de BERTopic (qui les trie par taille), pas les groupes.
     """
-    umap_model, hdbscan_model = composants(config)
+    umap_model, hdbscan_model = composants(config, len(vecteurs))
     reduits = umap_model.fit_transform(vecteurs)
     return [int(n) for n in hdbscan_model.fit(reduits).labels_]
 

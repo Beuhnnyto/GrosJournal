@@ -10,13 +10,16 @@ from pathlib import Path
 import psycopg
 
 from gazette.db import (
+    articles_a_classer,
     enregistrer_decisions,
+    enregistrer_faits_divers,
     gardes_recents,
     ids_tries,
     purger_rejets,
     remplacer_tri,
     textes_propres,
 )
+from gazette.faits_divers import FaitDivers, Geographie, charger_regles_fd, classer
 from gazette.normalisation import ArticleNormalise, normaliser_article
 from gazette.regles import ConfigQualite
 from gazette.storage import ids_bruts, purger_bruts, purger_journal
@@ -77,6 +80,23 @@ def retrier_tout(
     decisions = trier(articles, config, [])
     remplacer_tri(conn, decisions, traite_le, vecteurs_perimes(decisions, textes_propres(conn)))
     return decisions, erreurs
+
+
+def reperer_faits_divers(
+    conn: psycopg.Connection, regles_path: Path, traite_le: datetime | None
+) -> tuple[list[FaitDivers], int]:
+    """Classe les articles propres triés à `traite_le` (tous si None) : faits divers ou non.
+
+    Renvoie les faits divers et le nombre d'articles examinés. Les règles et la liste des
+    communes sont relues à chaque appel : un changement de faits_divers.yaml s'applique au
+    passage suivant (et à tout le stock avec `gazette faits-divers --recalculer`).
+    """
+    regles = charger_regles_fd(regles_path)
+    geo = Geographie.depuis_fichiers(regles_path.parent, regles.ignores)
+    articles = articles_a_classer(conn, traite_le)
+    faits = [f for a in articles if (f := classer(a, regles, geo)) is not None]
+    enregistrer_faits_divers(conn, [a.id for a in articles], faits)
+    return faits, len(articles)
 
 
 def purger(

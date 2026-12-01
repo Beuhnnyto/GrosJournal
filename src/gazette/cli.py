@@ -19,6 +19,7 @@ from gazette.db import (
     echantillon_relecture,
     enregistrer_relectures,
     evaluation_existe,
+    faits_divers_recents,
     format_date,
     historique_recent,
     lister_versions,
@@ -28,7 +29,8 @@ from gazette.db import (
     tableau_sources,
     themes_du_jour,
 )
-from gazette.qualite import retrier_tout
+from gazette.faits_divers import Geographie, charger_regles_fd, dessiner_arbre
+from gazette.qualite import reperer_faits_divers, retrier_tout
 from gazette.rapport import jour_paris
 from gazette.regles import charger_regles
 from gazette.sources import Source
@@ -62,10 +64,39 @@ def _retrier(settings: Settings) -> None:
     migrer(settings.database_url)
     with psycopg.connect(settings.database_url) as conn:
         decisions, erreurs = retrier_tout(conn, settings.data_dir, config, datetime.now(UTC))
+        faits, _ = reperer_faits_divers(conn, settings.faits_divers_path, None)
     gardes = sum(d.regle is None for d in decisions)
-    print(f"{gardes} gardés, {len(decisions) - gardes} rejetés")
+    print(f"{gardes} gardés, {len(decisions) - gardes} rejetés, dont {len(faits)} faits divers")
     for erreur in erreurs:
         print(erreur, file=sys.stderr)
+
+
+def _faits_divers(settings: Settings, args: argparse.Namespace) -> None:
+    """Les faits divers des dernières 24 h, d'une commune ou d'un département (la requête du
+    frontend) ; --recalculer reclasse tout le stock après un changement de faits_divers.yaml."""
+    migrer(settings.database_url)
+    with psycopg.connect(settings.database_url) as conn:
+        if args.recalculer:
+            faits, examines = reperer_faits_divers(conn, settings.faits_divers_path, None)
+            print(f"{len(faits)} faits divers sur {examines} articles propres")
+        code_insee = None
+        if args.commune:
+            regles = charger_regles_fd(settings.faits_divers_path)
+            geo = Geographie.depuis_fichiers(settings.faits_divers_path.parent, regles.ignores)
+            communes = geo.par_nom.get(args.commune, [])
+            if not communes:
+                sys.exit(f"commune inconnue : {args.commune!r} (nom exact, avec accents)")
+            code_insee = max(communes, key=lambda c: c.population).code_insee
+        fin = datetime.now(UTC)
+        lignes = faits_divers_recents(
+            conn, fin - timedelta(hours=args.heures), fin, code_insee, args.departement
+        )
+    for f in lignes:
+        lieu = f["commune"] or (f"dép. {f['departement']}" if f["departement"] else "lieu inconnu")
+        if f["commune"]:
+            lieu += f" ({f['departement']})"
+        print(f"{format_date(f['publie_le'])}  {lieu:<28} {f['source']:<20} {f['titre'][:90]}")
+    print(f"{len(lignes)} fait(s) divers sur {args.heures} h")
 
 
 def _tracer(settings: Settings, article_id: str) -> None:
@@ -107,7 +138,14 @@ def _afficher_themes(settings: Settings, jour: date | None) -> None:
         f"v{run['version_modele']}"
     )
     for t in themes:
-        print(f"{t['taille']:>4}  {t['nom']:<40} {', '.join(t['mots_cles'][:5])}")
+        if t["type"] == "sujet":
+            print(f"{t['taille']:>4}  {t['nom']:<40} {', '.join(t['mots_cles'][:5])}")
+    arbre = [
+        (t["numero"], t["parent"], t["nom"], t["taille"]) for t in themes if t["type"] != "sujet"
+    ]
+    if arbre:
+        print()
+        print("\n".join(dessiner_arbre(arbre)))
 
 
 def _par_defaut() -> str:
@@ -320,6 +358,13 @@ def main(argv: list[str] | None = None) -> None:
         "--fin", type=datetime.fromisoformat, help="fin de la fenêtre (défaut : maintenant)"
     )
     instantane.add_argument("--sortie", type=Path, default=Path("evaluation/instantane.npz"))
+    fd = sub.add_parser("faits-divers", help="les faits divers récents, par commune ou département")
+    fd.add_argument("--commune", help="nom exact de la commune (« Toulouse », « Saint-Brieuc »)")
+    fd.add_argument("--departement", help="code du département (« 31 », « 2A »)")
+    fd.add_argument("--heures", type=int, default=24, help="fenêtre, en heures (24 par défaut)")
+    fd.add_argument(
+        "--recalculer", action="store_true", help="reclasser tout le stock avant d'afficher"
+    )
     args = parser.parse_args(argv)
     settings = Settings.from_env()
 
@@ -386,6 +431,8 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "instantane":
         fin = args.fin or datetime.now(UTC)
         _instantane(settings, fin if fin.tzinfo else fin.replace(tzinfo=UTC), args.sortie)
+    elif args.command == "faits-divers":
+        _faits_divers(settings, args)
 
 
 if __name__ == "__main__":
