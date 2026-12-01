@@ -26,6 +26,22 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    # un vrai PostgreSQL pour les tests du SQL (TD 6 : registre, évaluations) ; même version que la
+    # stack. La base finit par _test : la fixture pg refuse d'effacer toute autre base.
+    services:
+      postgres:
+        image: postgres:17.12-alpine
+        env:
+          POSTGRES_USER: gazette
+          POSTGRES_PASSWORD: gazette
+          POSTGRES_DB: gazette_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gazette -d gazette_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://gazette:gazette@localhost:5432/gazette_test
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3  # setup-uv ne publie pas de tag majeur (v10)
@@ -34,13 +50,34 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest
 
+  # TD 6 : les réglages (config/clustering.yaml) sont jugés sur l'instantané des vecteurs d'hier
+  # (evaluation/instantane.npz, sans texte de presse). Recalé → job rouge → merge impossible.
+  evaluer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3  # setup-uv ne publie pas de tag majeur (v10)
+        with:
+          version: "0.13.5"
+      - run: uv sync --locked
+      - run: uv run gazette evaluer
+
+  # `image` est le check obligatoire qui ferme la porte du merge. Sans `if`, un job amont rouge le
+  # ferait « sauter », et GitHub compte un job sauté comme réussi : la PR resterait mergeable avec
+  # `evaluer` rouge. On le fait donc tourner quand même et échouer explicitement.
   image:
-    needs: [lint, test]
+    needs: [lint, test, evaluer]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
+      - name: lint, test et evaluer sont verts
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: |
+          echo "::error::lint=${{ needs.lint.result }} test=${{ needs.test.result }} evaluer=${{ needs.evaluer.result }} : pas d'image, merge bloqué"
+          exit 1
       - uses: actions/checkout@v7
       - name: Tag YYYYMMDDHHMMSS-sha
         id: meta

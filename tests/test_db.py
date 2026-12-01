@@ -72,3 +72,21 @@ def test_migration_0004_montee():
     assert "mots_cles TEXT[]" in sql
     assert "vecteur REAL[] NOT NULL" in sql
     assert "UPDATE alembic_version SET version_num='0004'" in sql
+
+
+def test_migration_0006_montee():
+    sql = _sql_hors_ligne(command.upgrade, "head")
+
+    for table in ["versions_modele", "historique_versions", "evaluations", "relectures"]:
+        assert f"CREATE TABLE {table}" in sql
+    # au plus une version en service : index unique partiel
+    assert "WHERE statut = 'production'" in sql
+    assert "ALTER TABLE regroupements ADD COLUMN version INTEGER" in sql
+    assert "UPDATE alembic_version SET version_num='0006'" in sql
+
+
+def test_migration_0006_descente():
+    sql = _sql_hors_ligne(command.downgrade, "head:0005")
+
+    assert "DROP TABLE versions_modele" in sql
+    assert "ALTER TABLE regroupements DROP COLUMN version" in sql

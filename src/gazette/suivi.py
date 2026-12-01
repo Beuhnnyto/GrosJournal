@@ -11,6 +11,7 @@ Ce module écrit dans un run déjà ouvert ; c'est regroupement.py qui l'ouvre e
 """
 
 import csv
+import hashlib
 import io
 from collections import Counter
 from datetime import datetime
@@ -21,7 +22,7 @@ from typing import Any
 import mlflow
 
 from gazette.clustering import ConfigRegroupement
-from gazette.themes import ArticleFenetre, Regroupement
+from gazette.themes import Affectation, ArticleFenetre, Regroupement, Theme
 
 EXPERIENCE = "gazette-themes"
 BIBLIOTHEQUES = ["bertopic", "sentence-transformers", "umap-learn", "hdbscan", "scikit-learn"]
@@ -95,3 +96,52 @@ def journaliser(
     mlflow.log_dict(themes_json(regroupement), "themes.json")
     mlflow.log_text(affectations_csv(regroupement, articles), "affectations.csv")
     mlflow.log_artifact(str(config_path))
+
+
+def journaliser_faits_divers(
+    faits_divers: list[dict[str, Any]],
+    regles_path: Path,
+    arbre: list[Theme],
+    affectations: list[Affectation],
+) -> None:
+    """Le cluster « Faits divers » du run : l'arbre (faits_divers_arbre.json), chaque fait divers
+    avec son lieu et son nœud (faits_divers.csv), et les règles qui les ont reconnus."""
+    mlflow.log_param("faits_divers_empreinte", hashlib.sha256(regles_path.read_bytes()).hexdigest())
+    numeros = {t.numero: t for t in arbre}
+    mlflow.log_dict(
+        {
+            "arbre": [
+                {
+                    "numero": t.numero,
+                    "type": t.type,
+                    "nom": t.nom,
+                    "parent": t.parent,
+                    "departement": t.departement,
+                    "taille": t.taille,
+                    "mots_cles": list(t.mots_cles),
+                }
+                for t in arbre
+            ]
+        },
+        "faits_divers_arbre.json",
+    )
+    noeud = {a.article_id: numeros[a.numero].nom for a in affectations}
+    sortie = io.StringIO()
+    ecrivain = csv.writer(sortie, lineterminator="\n")
+    ecrivain.writerow(
+        ["article_id", "source", "titre", "commune", "departement", "signal", "groupe"]
+    )
+    for f in faits_divers:
+        ecrivain.writerow(
+            [
+                f["id"],
+                f["source"],
+                f["titre"],
+                f["commune"] or "",
+                f["departement"] or "",
+                f["signal"],
+                noeud.get(f["id"], ""),
+            ]
+        )
+    mlflow.log_text(sortie.getvalue(), "faits_divers.csv")
+    mlflow.log_artifact(str(regles_path))

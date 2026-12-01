@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from gazette.clustering import charger_config
+from gazette.clustering import charger_config, config_depuis_octets
 
 FICHIER = Path(__file__).parent.parent / "config" / "clustering.yaml"
 
@@ -64,3 +64,31 @@ def test_refuse_booleen_mal_ecrit(tmp_path):
 def test_l_empreinte_suit_le_fichier(tmp_path):
     chemin = _variante(tmp_path, "min_cluster_size: 4", "min_cluster_size: 5")
     assert charger_config(chemin).empreinte != charger_config(FICHIER).empreinte
+
+
+def test_config_depuis_octets_meme_config():
+    # le registre (TD 6) garde le YAML en texte : la config doit s'en reconstruire à l'identique
+    assert config_depuis_octets(FICHIER.read_bytes()) == charger_config(FICHIER)
+
+
+def test_taille_min_theme_suit_le_volume():
+    config = charger_config(FICHIER)
+
+    assert config.hdbscan["min_cluster_fraction"] == 0.025
+    assert config.taille_min_theme(332) == 8  # 2,5 % d'une journée pleine
+    assert config.taille_min_theme(186) == 5
+    assert config.taille_min_theme(77) == 4  # jamais moins que min_cluster_size
+
+
+def test_ancienne_version_sans_fraction(tmp_path):
+    """Une version du registre d'avant le TD 6 n'a pas la clé : elle reste lisible (retour
+    arrière possible), avec l'ancien comportement (taille fixe)."""
+    texte = FICHIER.read_text(encoding="utf-8")
+    debut = texte.index("  min_cluster_fraction:")
+    fin = texte.index("  min_samples:")
+    ancienne = (texte[:debut] + texte[fin:]).encode("utf-8")
+
+    config = config_depuis_octets(ancienne)
+
+    assert config.hdbscan["min_cluster_fraction"] == 0.0
+    assert config.taille_min_theme(332) == 4

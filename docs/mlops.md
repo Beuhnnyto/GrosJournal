@@ -1,4 +1,4 @@
-# MLOps : les thèmes du jour (TD 5)
+# MLOps : les thèmes du jour (TD 5 et TD 6)
 
 Chaque jour, la gazette regroupe les articles propres des dernières 24 h en **thèmes nommés**
 (« budget · vote · deputes »), et garde la trace de chaque calcul : sur quelles données, avec quel
@@ -81,6 +81,7 @@ flow Prefect **`regrouper-themes`** (tâche `calculer-themes`) :
 | moins de 20 articles sur 24 h | pas de run ; un seul WARNING dans le journal du jour ; nouvel essai à chaque passage |
 | serveur MLflow arrêté | pas de thèmes (ils ne seraient pas tracés) ; ligne ERROR ; nouvel essai au passage suivant. La collecte et le tri, eux, continuent. |
 | erreur pendant le calcul | le run est marqué `FAILED` dans MLflow (avec l'erreur), rien en base, nouvel essai au passage suivant |
+| seuil `recale` franchi (TD 6) | le run est tracé dans MLflow avec `verdict=recale` ; les thèmes d'hier restent en base ; ERROR et message Discord ; pas de nouvel essai le même jour (§ 9) |
 | `gazette regrouper` lancé à la main | un run immédiat, marqué `declencheur=manuel` ; il devient « les thèmes du jour » (le plus récent gagne) et compte comme le run du jour |
 
 Les thèmes ne sont écrits en base **qu'après** la fin du run MLflow : il n'y a jamais de thèmes en
@@ -96,11 +97,11 @@ nommé `themes-AAAA-MM-JJ`. Chaque run contient :
 | Parameters : données | `fenetre_debut`, `fenetre_fin`, `nb_articles`, `hash_entree`, `source.<nom>` (articles par source) |
 | Parameters : modèle | `modele_nom`, `modele_revision`, `version.bertopic`, `version.sentence_transformers`, `version.umap_learn`, `version.hdbscan`, `version.scikit_learn` |
 | Parameters : réglages | tout `clustering.yaml` (`umap.n_neighbors`…) et son empreinte `config_empreinte` (sha256) |
-| Metrics | `nb_articles`, `nb_themes`, `taille_mediane`, `part_bruit`, `silhouette`, `vecteurs_calcules` |
+| Metrics | `nb_articles`, `nb_themes`, `taille_mediane`, `part_bruit`, `part_plus_gros_theme`, `silhouette`, `vecteurs_calcules`, `faits_divers_exclus`, `faits_divers_departements` (et `relecture_bien_places` après une relecture) |
 | Metrics : durées | `duree_s` (total) et une par étape : `duree_vecteurs_s`, `duree_regroupement_s`, `duree_registre_s`, `duree_suivi_s` — à regarder en premier quand un run est lent |
-| Artifacts | `themes.json` (noms, mots-clés, tailles), `affectations.csv` (chaque article et son thème, ou `bruit`), `clustering.yaml` tel qu'utilisé |
+| Artifacts | `themes.json` (noms, mots-clés, tailles), `affectations.csv` (chaque article et son thème, ou `bruit`), `clustering.yaml` de la version en service, `evaluation.yaml` tel qu'utilisé (TD 6), `faits_divers_arbre.json`, `faits_divers.csv` et `faits_divers.yaml` (le cluster « Faits divers », voir [`faits_divers.md`](faits_divers.md)) |
 | Logged models | `modele` : le BERTopic du run, version du registre (§ 6) |
-| Tags | `declencheur` (`pipeline` ou `manuel`), `git_commit` (commit de l'image), `version_modele` |
+| Tags | `declencheur` (`pipeline` ou `manuel`), `git_commit` (commit de l'image), `version_modele`, `version` (version des réglages, § 10), `verdict` et `raisons` (§ 9) |
 
 La **silhouette** va de -1 à 1 : plus elle est haute, mieux les thèmes sont séparés. Elle est
 calculée sur les vecteurs d'origine (sans le bruit), donc elle ne dépend pas des réglages d'UMAP,
@@ -222,3 +223,131 @@ noter ici ce qui est bon, ce qui est absurde, et une hypothèse sur pourquoi.
 - **Bon** :
 - **Absurde** :
 - **Hypothèse** :
+
+## 9. Évaluation de chaque run (TD 6)
+
+Un regroupement qui tourne tous les jours n'est bon que si quelque chose le vérifie. Après chaque
+run, le pipeline calcule les métriques, les compare aux seuils de
+[`config/evaluation.yaml`](../config/evaluation.yaml) et rend un **verdict** :
+
+| Verdict | Quand | Thèmes en base | Alias MLflow `en-base` / `production` | Journal, Discord |
+|---|---|---|---|---|
+| `accepte` | aucun seuil `recale` franchi, pas d'alerte qui dure | écrits | déplacés | INFO |
+| `revue` | une **même alerte** deux runs de suite (jours différents), ou une relecture humaine sous 6/10 | écrits, run marqué « à revoir » | déplacés | WARNING + message Discord |
+| `recale` | un seuil `recale` franchi | **non écrits** : ceux d'hier restent | inchangés | ERROR + message Discord |
+
+Seuils (proposés le 01/12/2026 d'après nos quatre premiers runs : 12–14 % de bruit, plus gros thème
+≈ 10 %, silhouette 0,16 ; à confirmer en équipe) :
+
+| Métrique | Recalé si | Alerte si | Ce qu'elle repère |
+|---|---|---|---|
+| `part_bruit` | > 0,40 | > 0,25 | des articles laissés sans thème |
+| `part_plus_gros_theme` | > 0,25 | > 0,15 | un fourre-tout qui avale les autres thèmes |
+| `nb_themes` | < 5 | — | un regroupement raté (tout dans un ou deux groupes) |
+| `silhouette` | < 0 | < 0,08 | des thèmes qui se chevauchent |
+| `nb_themes`, `taille_mediane` | — | écart > 50 % de la médiane des 7 derniers jours non recalés (au moins 3) | une dérive brutale |
+
+**La dérive.** La presse change de sujets tous les jours : un jour à 26 % de bruit n'est pas un
+problème, deux jours de suite en sont un. D'où la règle « une même alerte sur `jours_consecutifs`
+runs d'affilée → `revue` », vérifiée à chaque run contre la table `evaluations`.
+
+**Où lire le verdict.** Sur le run MLflow : tags `verdict`, `raisons`, `version` ; métrique
+`part_plus_gros_theme` ; artefact `evaluation.yaml` tel qu'utilisé. En base : table `evaluations`
+(une ligne par run, recalés compris). Dans Prefect : l'artefact `themes-du-jour` affiche verdict,
+version et raisons. Un run recalé compte quand même comme le run du jour : pas de nouvel essai
+toutes les 30 min avec les mêmes réglages ; la correction passe par une PR ou un retour arrière.
+
+```sql
+-- les verdicts des sept derniers jours
+SELECT jour, verdict, raisons, metriques->>'part_bruit' AS bruit, version
+FROM evaluations ORDER BY cree_le DESC LIMIT 7;
+```
+
+## 10. Le registre : quelle version tourne ce matin
+
+BERTopic est réentraîné chaque jour sur les articles du jour : on ne met pas en service un modèle
+entraîné, on met en service **une façon de regrouper**. Une **version** = un `clustering.yaml`
+(UMAP, HDBSCAN, nommage, planification, modèle de vecteurs et sa révision), reconnue par son
+empreinte sha256. Le registre est la table **`versions_modele`** (statuts `candidat`,
+`production`, `retiree`) et son historique **`historique_versions`** (chaque changement : date,
+auteur, raison). La base garantit **une seule** version `production`.
+
+La question du matin, en une requête :
+
+```sql
+SELECT version, promue_le, par_qui, commit, parametres
+FROM versions_modele WHERE statut = 'production';
+```
+
+ou `docker compose exec worker gazette versions` (versions et dix derniers changements).
+
+**Le pipeline lit ses paramètres dans le registre**, avant chaque run : plus dans le fichier.
+Le fichier (ou `main` sur le serveur, § 11) ne sert qu'à **proposer** une nouvelle version.
+
+**Copie dans MLflow.** La table fait foi ; l'alias **`production`** du modèle
+`gazette-themes-bertopic` (onglet *Models*) est posé sur le modèle entraîné du dernier run accepté
+de la version en service, avec le tag `version_config`. Si MLflow est injoignable pendant une
+promotion, la promotion est faite quand même (avertissement) et l'alias est recopié au run suivant.
+
+## 11. Circuit de promotion : un changement de réglage passe par la CI
+
+```
+1. branche + PR qui modifie config/clustering.yaml
+2. gazette instantane            → evaluation/instantane.npz (vecteurs d'hier, sans texte), commité
+3. CI, job « evaluer »           → UMAP + HDBSCAN sur l'instantané avec le YAML de la PR, seuils
+                                   recale → job rouge → merge impossible ; sinon la PR est candidate
+                                   (le résumé du job montre métriques et verdict)
+4. relecture + merge sur main    (protection de branche : lint, test, evaluer, image verts)
+5. serveur, au run quotidien     → lit config/clustering.yaml sur main (API GitHub, dépôt public)
+                                   empreinte jamais vue → version enregistrée (candidat) puis promue
+                                   production : par_qui = auteur du commit, origine = main@<sha>
+6. le run du jour tourne avec la nouvelle version et reçoit son verdict
+```
+
+- **Pourquoi un instantané ?** La CI de GitHub ne voit pas notre base (le serveur est un PC de
+  l'équipe derrière une box) et le dépôt est public : on lui donne seulement les vecteurs (384
+  nombres par article, ids sha256), aucun texte de presse. Les seuils ne portent que sur des
+  métriques calculées à partir des vecteurs, donc c'est suffisant. La dérive, elle, se juge sur le
+  serveur, jour après jour.
+- **Mêmes groupes en CI et dans le pipeline** : `themes.grouper` (UMAP puis HDBSCAN) construit les
+  mêmes objets que ceux passés à BERTopic ; un test vérifie que les deux donnent la même partition.
+- **Sans geste manuel** : le serveur va chercher la config sur `main` (réglage
+  `CONFIG_DEPUIS=github:Beuhnnyto/GrosJournal@main` dans `.env`). GitHub injoignable → avertissement,
+  on garde la version en service. Seule une empreinte **jamais vue** est promue d'office : une
+  version retirée par un retour arrière n'est jamais remise en service toute seule.
+- **Limite** : seuls les **paramètres** sont déployés ainsi. Un changement de code Python demande
+  `git pull` puis `docker compose up -d --build` sur le serveur (SSH).
+- En développement (`CONFIG_DEPUIS` vide), le fichier `./config/clustering.yaml` joue le rôle de
+  `main` : le modifier crée une nouvelle version au run suivant.
+
+## 12. Retour arrière
+
+```bash
+docker compose exec worker gazette retour-arriere --raison "pourquoi"   # la version précédente
+docker compose exec worker gazette promouvoir 2 --raison "pourquoi"     # une version précise
+docker compose exec worker gazette versions                              # vérifier
+docker compose exec worker gazette regrouper                             # relancer maintenant (sinon : au run suivant)
+```
+
+`--par` vaut par défaut l'utilisateur du système ; la raison est écrite dans l'historique. La
+version remise en service est utilisée **au prochain run** ; les thèmes déjà en base ne sont pas
+recalculés (un `gazette regrouper` le fait tout de suite : le run le plus récent du jour fait foi).
+
+**Testé automatiquement** (`tests/test_registre.py`, `tests/test_cli_registre.py`, contre un vrai
+PostgreSQL dans la CI) : retour arrière puis retour à l'actuelle, historique, une seule production,
+retour arrière impossible sans version précédente, empreinte retirée jamais repromue.
+
+**Exécuté pour de vrai** : *trace à compléter après l'exécution sur la stack (Tâche 9).*
+
+## 13. Relecture humaine d'un échantillon
+
+```bash
+docker compose exec -it worker gazette relire            # run du jour ; ou : relire AAAA-MM-JJ
+```
+
+Dix articles du run, tirés au hasard (toujours les mêmes pour un run donné), avec le nom de leur
+thème : on répond `o` (bien placé), `n`, ou `?` (je ne sais pas). Les réponses vont dans la table
+`relectures` ; la métrique `relecture_bien_places` et le tag `relu_par` sur le run MLflow. Moins de
+6 bien placés sur 10 (en proportion des réponses o/n) → le run passe en `revue`. Ce que la
+relecture mesure et que les métriques ne voient pas : un thème bien séparé des autres
+(bonne silhouette) peut quand même mélanger deux sujets sans rapport.
