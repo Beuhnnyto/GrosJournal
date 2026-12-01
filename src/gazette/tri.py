@@ -57,17 +57,19 @@ def _doublon(
             if g.mots == article.mots:
                 return Decision(article, "R10_doublon_exact", f"même titre que {g.source}", g.id)
 
+    # Chaque candidat est jugé à SON seuil (même source ou non), puis on garde le plus ressemblant
+    # parmi ceux qui le passent. Prendre d'abord le plus ressemblant, puis tester son seuil, ferait
+    # qu'un article d'une autre source à 0.8 (sous 0.85) masque un doublon de la même source à 0.7.
     meilleur, score = None, 0.0
     # à égalité de score, le plus ancien l'emporte
     for g in sorted(proches(approche["fenetre_heures"]), key=lambda g: (g.publie_le, g.id)):
         j = jaccard(article.mots, g.mots)
-        if j > score:
+        seuil = approche["meme_source" if g.source == article.source else "autres_sources"]
+        if j >= seuil and j > score:
             meilleur, score = g, j
     if meilleur is not None:
-        seuil = approche["meme_source" if meilleur.source == article.source else "autres_sources"]
-        if score >= seuil:
-            detail = f"Jaccard {score:.2f} avec {meilleur.source}"
-            return Decision(article, "R11_doublon_approche", detail, meilleur.id)
+        detail = f"Jaccard {score:.2f} avec {meilleur.source}"
+        return Decision(article, "R11_doublon_approche", detail, meilleur.id)
     return None
 
 
