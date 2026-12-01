@@ -58,9 +58,14 @@ services:
       DATABASE_URL: postgresql://gazette:${POSTGRES_PASSWORD:-gazette}@postgres:5432/gazette
       PREFECT_API_URL: http://prefect:4200/api
       PREFECT_HOME: /tmp/prefect
+      # alerte des contrôles de qualité (TD 4) : l'adresse est dans .env, jamais dans le dépôt
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
     volumes:
       - ./data:/app/data
       - ./sources.csv:/app/sources.csv:ro
+      # règles modifiables sans reconstruire l'image ; rapports lisibles depuis ce PC
+      - ./regles.toml:/app/regles.toml:ro
+      - ./rapports:/app/rapports
     depends_on:
       postgres:
         condition: service_healthy

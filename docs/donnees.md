@@ -1,7 +1,9 @@
-# Dictionnaire des données (TD 3)
+# Dictionnaire des données (TD 3 et TD 4)
 
-Deux structures : les **articles bruts**, en fichiers, et la table **`sources`**, dans PostgreSQL.
-Au TD 3, on stocke ce que les flux publient, sans trier : le tri arrive au TD 4.
+Au TD 3, on stocke ce que les flux publient, sans trier : les **articles bruts**, en fichiers, et la
+table **`sources`**, dans PostgreSQL. Au TD 4, chaque passage trie le brut : ce qu'on garde va dans
+**`articles_propres`**, ce qu'on écarte dans **`rejets`** (avec la règle), et les contrôles de
+qualité dans **`controles`** (§ 5 à 8). Le § 9 est le contrat de données.
 
 ## 1. Articles bruts : `data/articles_bruts/<source>/<id>.json`
 
@@ -48,7 +50,7 @@ par le collecteur.
 | `last_modified` | `text` ou `NULL` | date renvoyée par le serveur | renvoyée dans `If-Modified-Since` au passage suivant |
 | `derniere_erreur` | `text` ou `NULL` | message du dernier échec | ex. `503 Service Unavailable (après 3 essais)`. Remis à `NULL` à la réussite suivante. *Ajout par rapport à la consigne : il dit pourquoi une source dort.* |
 
-Alembic ajoute sa propre table, `alembic_version`, qui contient la version du schéma (`0002`).
+Alembic ajoute sa propre table, `alembic_version`, qui contient la version du schéma (`0003`).
 La migration `0002_retire_articles` supprime la table `articles` du TD 2.
 
 ## 3. Journal structuré : `data/journal/collecte-AAAA-MM-JJ.jsonl`
@@ -88,3 +90,112 @@ python -c "import json,collections,sys; c=collections.Counter(e['source'] for e 
 | ignorés | reçus − écrits : déjà collectés, ou sans titre / sans lien |
 | inchangé (304) | le serveur dit que le flux n'a pas bougé depuis notre ETag / Last-Modified : rien n'est retéléchargé |
 | échec | erreur passagère (408, 429, 5xx, timeout, connexion), après 3 essais espacés de 2 s puis 4 s, **ou** erreur définitive (autre 4xx, flux illisible), sans nouvel essai |
+
+## 5. Table `articles_propres` (TD 4)
+
+Ce qu'on a le droit de republier dans la gazette, **rien de plus** : ni payload, ni auteur, ni texte
+intégral. Créée par la migration `0003_qualite`. Une ligne = un fichier brut qui a passé toutes
+les règles de `regles.toml`.
+
+| Colonne | Type | Rôle | Règle |
+|---|---|---|---|
+| `id` | `text`, clé primaire | = `id` du fichier brut | c'est ce qui relie l'article à son brut (traçabilité) |
+| `source` | `text` | nom de la source | |
+| `lien` | `text` | URL de l'article | telle que reçue |
+| `titre` | `text` | titre nettoyé | HTML et caractères invisibles retirés, encodage réparé, espaces normalisés |
+| `extrait` | `text` | résumé nettoyé | ≤ 300 caractères, coupé au dernier mot entier |
+| `publie_le` | `timestamptz`, jamais `NULL` | date de publication, en UTC | si le flux n'en donne pas : date de collecte |
+| `date_estimee` | `boolean` | vrai si `publie_le` est la date de collecte | pour ne pas prendre une date estimée pour une vraie |
+| `rubrique` | `text` ou `NULL` | 1ʳᵉ catégorie du flux, nettoyée | |
+| `chemin_brut` | `text` | `articles_bruts/<source>/<id>.json` | relatif au dossier `data/` |
+| `recupere_le` | `timestamptz` | date de collecte (copiée du brut) | sert aux cumuls par jour, aux contrôles C03 et C05 |
+| `traite_le` | `timestamptz` | début du passage qui l'a trié | sert au « dernier passage » du rapport |
+
+Index sur `publie_le`, `recupere_le` et `source`.
+
+## 6. Table `rejets` (TD 4)
+
+Ce qui a été écarté, et **pourquoi**. Mêmes colonnes d'identité que `articles_propres` (`id`,
+`source`, `lien`, `titre`, `publie_le`, `chemin_brut`, `recupere_le`, `traite_le`), plus :
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `regle` | `text` | la règle qui a rejeté l'article (`R07_programme_tv`…) : une seule, la première qui correspond |
+| `detail` | `text` ou `NULL` | ce qu'elle a vu : `hote : programmetv.ouest-france.fr`, `publié 74 jours avant la collecte`, `Jaccard 0.92 avec Le Monde` |
+| `doublon_de` | `text` ou `NULL` | pour R10 et R11 : l'`id` de l'article **gardé** dont celui-ci est la copie. Permet de compter toutes les sources d'un même sujet. |
+
+Index sur `recupere_le`, `traite_le` et `regle`. Les règles sont décrites dans
+[`docs/qualite.md`](qualite.md).
+
+**Pourquoi deux dates (`recupere_le` et `traite_le`)** : après un `gazette retrier`, tout a le même
+`traite_le`. Si les cumuls du jour se fondaient dessus, le rapport du jour compterait tout le brut
+depuis le début.
+
+## 7. Table `controles` (TD 4)
+
+L'historique des contrôles de qualité : une ligne par contrôle et par passage.
+
+| Colonne | Type | Rôle |
+|---|---|---|
+| `passage` | `timestamptz` | début du passage (clé primaire avec `controle`) |
+| `controle` | `text` | `C01_aucune_date_future` … `C06_tracabilite` |
+| `ok` | `boolean` | le fait est-il vérifié ? |
+| `valeur` | `double precision` | ce qu'on a mesuré (nombre de cas, pire taux de rejet…) |
+| `seuil` | `double precision` | le seuil, lu dans la section `[controles]` de `regles.toml` |
+| `message` | `text` | explication lisible (`Ouest-France 92 % (46/50)`) |
+
+Elle sert aussi d'**anti-spam** : l'alerte Discord ne part que si `ok` a changé depuis le passage
+précédent.
+
+## 8. Rapport de qualité : `rapports/qualite-AAAA-MM-JJ.md`
+
+Un fichier par jour (date de Paris), **réécrit à chaque passage** et publié aussi dans l'onglet
+Artifacts de Prefect (`rapport-qualite`). Contenu : dernier passage, cumul du jour, rejets par règle
+(avec deux exemples), par source (⚠️ au-delà de 50 % de rejets), tableau source × règle, les cinq
+rejets les plus fréquents, état des contrôles. Le dossier `rapports/` n'est pas versionné.
+
+## 9. Contrat de données
+
+Ce que la gazette promet à ceux qui utilisent ses données (le TD 5, l'édition du TD 6).
+
+**Schéma.** `articles_propres`, `rejets` et `controles` comme décrits aux § 5 à 7, versionnés par
+Alembic (`0003`). Un changement de schéma passe par une nouvelle migration, jamais par une
+modification à la main.
+
+**Fraîcheur.** Un article publié dans un flux est dans `articles_propres` au plus tard **30 min**
+après (un passage), sauf panne. Le contrôle `C05_fraicheur` sonne si aucun article n'est arrivé en
+3 h alors que le flow tourne. Limite connue : si Docker est arrêté, le flow ne tourne plus et rien
+ne sonne ; la surveillance externe est prévue au TD 8. En attendant, l'interface Prefect montre les
+passages en retard.
+
+**Rétention.**
+
+| Donnée | Durée | Ensuite |
+|---|---|---|
+| fichiers bruts (`data/articles_bruts/`) | 90 jours | supprimés automatiquement à chaque passage |
+| journal (`data/journal/`) | 90 jours | supprimé automatiquement |
+| `rejets` | 90 jours | lignes supprimées automatiquement |
+| `articles_propres` | 1 an | à purger (pas encore automatique) |
+| rapports de qualité | 1 an | à purger (pas encore automatique) |
+| éditions (TD 6) | 1 mois en ligne | puis déplacées vers un stockage froid (archive compressée hors du serveur web), supprimées à 1 an. Écrit maintenant, appliqué quand les éditions existeront. |
+
+**Ordre de purge** : les fichiers bruts d'abord, puis les rejets, **avec une heure de retard**.
+Dans l'autre ordre, un fichier dont le rejet vient d'être effacé serait vu comme « pas encore
+trié » et trié de nouveau ; l'heure de retard couvre les quelques secondes entre le début du
+passage (`recupere_le`) et l'écriture du fichier. Le seuil de 90 jours est réglable (`[purge] jours`
+dans `regles.toml`).
+
+**Ce qu'on ne stocke pas.** Le texte intégral des articles, les images, les commentaires, aucun nom
+de personne (auteur, contributeur, crédit photo), et aucun payload dans `articles_propres`. Le
+payload reste seulement dans le brut, filtré (§ 1), le temps de la rétention.
+
+**Traçabilité.** Pendant 90 jours, de tout article propre ou rejeté, on retrouve le fichier brut
+(`chemin_brut`), donc l'item tel que reçu (`payload`) et la source :
+
+```bash
+docker compose exec worker gazette tracer <id>
+```
+
+Au-delà de 90 jours, le brut est purgé : il reste dans `articles_propres` la source et le lien vers
+l'article d'origine, ce qui suffit à remonter à la rédaction. Le contrôle `C06_tracabilite` vérifie
+la promesse des 90 jours à chaque passage.

@@ -1,0 +1,100 @@
+# Règles d'exclusion du TD 4 : ce qui ne doit pas finir dans la gazette.
+#
+# Lu à chaque passage : une modification est prise en compte au passage suivant, sans reconstruire
+# l'image. Pour que les articles déjà triés en profitent : `gazette retrier`.
+#
+# Ordre = ordre d'application : la PREMIÈRE règle qui correspond rejette l'article (chaque rejet
+# est donc compté une seule fois dans le rapport). Les règles de doublon passent toujours en dernier.
+#
+# Deux sortes de règles :
+#   sorte = "motif"    : une expression régulière (insensible à la casse) cherchée dans `champs`,
+#                        parmi titre, resume, rubrique, chemin (le lien SANS ses paramètres ?…),
+#                        hote (www.ouest-france.fr…)
+#   sorte = "integree" : la logique est dans src/gazette/regles.py et tri.py ; les seuils sont ici
+#
+# Chaque règle doit être décrite dans docs/qualite.md (un test le vérifie).
+# Motifs entre apostrophes '…' : chaînes littérales TOML, l'antislash \ n'a pas besoin d'être doublé.
+
+[[regle]]
+id = "R01_titre_vide"
+sorte = "integree"
+description = "titre vide, ou sans aucune lettre, une fois nettoyé"
+
+[[regle]]
+id = "R02_encodage_casse"
+sorte = "integree"
+description = "titre ou résumé encore illisible (Ã©, â€, �) après la tentative de réparation"
+
+[[regle]]
+id = "R03_date_future"
+sorte = "integree"
+description = "publié après la collecte, au-delà de la tolérance (horloge de l'éditeur fausse)"
+tolerance_minutes = 60
+
+[[regle]]
+id = "R04_perime"
+sorte = "integree"
+description = "publié plus de N jours avant la collecte : vieux contenu remis en avant dans le flux"
+jours = 7
+
+[[regle]]
+id = "R05_publi"
+sorte = "motif"
+description = "publi-reportage, contenu sponsorisé ou partenaire"
+champs = ["titre", "rubrique", "chemin"]
+motif = '\bpubli[- ]?(reportage|rédactionnel|information)|\bcontenu (sponsorisé|partenaire)|\ben partenariat avec\b|/partenaires?/'
+
+[[regle]]
+id = "R06_horoscope"
+sorte = "motif"
+description = "horoscope, astrologie"
+champs = ["titre", "rubrique", "chemin"]
+motif = '\bhoroscope|\bastrolog'
+
+[[regle]]
+id = "R07_programme_tv"
+sorte = "motif"
+description = "programmes et feuilletons TV (sites programmetv.*, tvmag.*)"
+champs = ["hote", "titre"]
+motif = '^(programmetv|tvmag)\.|\bprogramme tv\b|résumés en avance des épisodes'
+
+[[regle]]
+id = "R08_jeux_concours"
+sorte = "motif"
+description = "jeux, quiz, concours (mots entiers : ni « jeunes » ni « Jeux olympiques »)"
+champs = ["titre", "chemin"]
+motif = '\b(mots[- ](fléchés|croisés)|sudoku|quiz|jeux?[- ]concours|espace jeux)\b|/jeux/'
+
+[[regle]]
+id = "R09_meteo"
+sorte = "motif"
+description = "bulletins météo (titre qui commence par « Météo »)"
+champs = ["titre"]
+motif = '^météo\b'
+
+[[regle]]
+id = "R10_doublon_exact"
+sorte = "integree"
+description = "mêmes mots de titre qu'un article déjà gardé (toutes sources), dans la fenêtre"
+fenetre_heures = 48
+
+[[regle]]
+id = "R11_doublon_approche"
+sorte = "integree"
+description = "titre presque identique (Jaccard) à un article déjà gardé, dans la fenêtre"
+meme_source = 0.6
+autres_sources = 0.85
+fenetre_heures = 48
+
+# Seuils des contrôles, vérifiés après chaque passage (src/gazette/controles.py). Pour déclencher
+# l'alerte pour de vrai : baisser taux_rejet_max (par exemple 0.05), puis le remettre.
+[controles]
+date_future_tolerance_minutes = 60  # C01
+taux_rejet_max = 0.8                # C03 : rejetés / entrés, par source, sur 24 h
+taux_rejet_min_entres = 10          # C03 : une source qui a reçu moins d'articles n'est pas jugée
+fraicheur_heures = 3                # C05 : au moins un article collecté dans cette fenêtre
+tracabilite_jours = 90              # C06 : les articles propres de moins de N jours ont leur brut
+
+# Rétention : brut, journal et rejets de plus de N jours sont purgés à chaque passage.
+[purge]
+jours = 90

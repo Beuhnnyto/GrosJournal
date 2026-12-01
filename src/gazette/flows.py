@@ -1,17 +1,25 @@
-"""Flow Prefect : un passage de collecte sur toutes les sources actives."""
+"""Flow Prefect : un passage = collecte (TD 3), puis tri, contrôles, rapport et purge (TD 4)."""
 
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import psycopg
 from prefect import flow, get_run_logger, task
+from prefect.artifacts import create_markdown_artifact, create_table_artifact
+from prefect.cache_policies import NO_CACHE
 
+from gazette.alerte import changements, envoyer_discord, raison_echec
 from gazette.collect import Bilan, EtatSource, apres_passage, collecter, ligne_journal, ligne_totaux
 from gazette.config import Settings
+from gazette.controles import ResultatControle, enregistrer_controles, etats_precedents, verifier
 from gazette.db import enregistrer_etat, lire_etats, synchroniser_sources
 from gazette.journal import ecrire_evenement, evenement_passage, evenement_source
+from gazette.qualite import purger, trier_lot
+from gazette.rapport import calculer_stats, construire_rapport, ecrire_rapport, jour_paris
+from gazette.regles import ConfigQualite, charger_regles
 from gazette.sources import load_sources
 
 
@@ -28,12 +36,86 @@ def collecter_source(etat: EtatSource, settings: Settings, maintenant: datetime)
     )
 
 
+# Les tâches du TD 4 ouvrent leur propre connexion ; NO_CACHE : un passage ne doit jamais
+# réutiliser le résultat d'un passage précédent.
+@task(name="trier-nouveaux", cache_policy=NO_CACHE)
+def trier_nouveaux(settings: Settings, config: ConfigQualite, passage: datetime) -> tuple[int, int]:
+    logger = get_run_logger()
+    with psycopg.connect(settings.database_url) as conn:
+        decisions, erreurs = trier_lot(conn, settings.data_dir, config, passage)
+    for erreur in erreurs:
+        logger.error(erreur)
+    gardes = sum(d.regle is None for d in decisions)
+    rejetes = len(decisions) - gardes
+    logger.info(f"tri : {gardes} gardés, {rejetes} rejetés")
+    return gardes, rejetes
+
+
+@task(name="controler-qualite", cache_policy=NO_CACHE)
+def controler_qualite(
+    settings: Settings, config: ConfigQualite, passage: datetime
+) -> list[ResultatControle]:
+    """Vérifie les faits, garde l'historique, et alerte Discord si un contrôle change d'état.
+
+    Un contrôle faux ne fait pas échouer le passage : il écrit une ligne ERROR et alerte.
+    """
+    logger = get_run_logger()
+    with psycopg.connect(settings.database_url) as conn:
+        precedents = etats_precedents(conn)  # lu AVANT d'enregistrer ce passage
+        resultats = verifier(conn, settings.data_dir, passage, config.controles)
+        enregistrer_controles(conn, passage, resultats)
+    for r in resultats:
+        if not r.ok:
+            logger.error(f"{r.id} : {r.valeur:g} (seuil {r.seuil:g}) — {r.message}")
+    create_table_artifact(
+        key="controles-qualite",
+        table=[asdict(r) for r in resultats],
+        description="Contrôles de qualité du dernier passage",
+    )
+    messages = changements(precedents, resultats)
+    if messages:
+        if not settings.discord_webhook_url:
+            logger.warning("alerte non envoyée : DISCORD_WEBHOOK_URL absent")
+        else:
+            try:
+                envoyer_discord(settings.discord_webhook_url, "\n".join(messages))
+                logger.info(f"alerte envoyée sur Discord ({len(messages)} changement(s))")
+            except httpx.HTTPError as exc:
+                logger.error(f"alerte non envoyée : {raison_echec(exc)}")
+    return resultats
+
+
+@task(name="rapport-qualite", cache_policy=NO_CACHE)
+def rapport_qualite(
+    settings: Settings, passage: datetime, resultats: list[ResultatControle]
+) -> str:
+    jour = jour_paris(passage)
+    with psycopg.connect(settings.database_url) as conn:
+        stats = calculer_stats(conn, passage, jour, resultats)
+    texte = construire_rapport(stats)
+    chemin = ecrire_rapport(settings.rapports_dir, jour, texte)
+    create_markdown_artifact(key="rapport-qualite", markdown=texte, description=chemin.name)
+    get_run_logger().info(f"rapport : {chemin}")
+    return str(chemin)
+
+
+@task(name="purger", cache_policy=NO_CACHE)
+def purger_anciens(settings: Settings, config: ConfigQualite, passage: datetime) -> dict:
+    with psycopg.connect(settings.database_url) as conn:
+        purges = purger(conn, settings.data_dir, passage, config.purge_jours)
+    get_run_logger().info(
+        f"purge (plus de {config.purge_jours} jours) : {purges['bruts']} fichier(s) brut(s), "
+        f"{purges['rejets']} rejet(s), {purges['journal']} journal(aux)"
+    )
+    return purges
+
+
 @flow(name="ingest-feeds")
 def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
-    """Collecte chaque source active ; met à jour la table `sources`.
+    """Collecte chaque source active, puis trie, contrôle, rapporte et purge.
 
-    Une source en échec n'empêche pas les autres d'être collectées. Le run finit en échec
-    (rouge dans Prefect) si au moins une source a échoué pendant ce passage.
+    Une source en échec n'empêche ni les autres d'être collectées, ni le tri. Le run finit en
+    échec (rouge dans Prefect) si au moins une source a échoué pendant ce passage.
     """
     logger = get_run_logger()
     settings = Settings.from_env()
@@ -74,6 +156,15 @@ def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
         settings.data_dir,
         evenement_passage(list(bilans.values()), maintenant, time.perf_counter() - debut),
     )
+
+    # TD 4. Les règles sont lues APRÈS la collecte : un regles.toml cassé fait échouer le
+    # passage avec un message clair, mais les articles du passage sont déjà collectés.
+    config = charger_regles(settings.regles_path)
+    trier_nouveaux(settings, config, maintenant)
+    resultats = controler_qualite(settings, config, maintenant)
+    rapport_qualite(settings, maintenant, resultats)
+    purger_anciens(settings, config, maintenant)
+
     echecs = [nom for nom, b in bilans.items() if b.statut == "echec"]
     if echecs:
         raise RuntimeError(f"Sources en échec pendant ce passage : {', '.join(echecs)}")
