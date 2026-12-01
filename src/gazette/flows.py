@@ -1,8 +1,9 @@
-"""Flow Prefect : un passage = collecte (TD 3), puis tri, contrôles, rapport et purge (TD 4)."""
+"""Flow Prefect : un passage = collecte (TD 3), puis tri, contrôles, rapport et purge (TD 4),
+puis, une fois par jour, le regroupement en thèmes (TD 5)."""
 
 import time
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
@@ -12,15 +13,25 @@ from prefect.artifacts import create_markdown_artifact, create_table_artifact
 from prefect.cache_policies import NO_CACHE
 
 from gazette.alerte import changements, envoyer_discord, raison_echec
+from gazette.clustering import charger_config
 from gazette.collect import Bilan, EtatSource, apres_passage, collecter, ligne_journal, ligne_totaux
 from gazette.config import Settings
 from gazette.controles import ResultatControle, enregistrer_controles, etats_precedents, verifier
-from gazette.db import enregistrer_etat, lire_etats, synchroniser_sources
+from gazette.db import (
+    enregistrer_etat,
+    jour_dernier_regroupement,
+    lire_etats,
+    synchroniser_sources,
+)
 from gazette.journal import ecrire_evenement, evenement_passage, evenement_source
 from gazette.qualite import purger, trier_lot
 from gazette.rapport import calculer_stats, construire_rapport, ecrire_rapport, jour_paris
 from gazette.regles import ConfigQualite, charger_regles
+from gazette.regroupement import lien_run, regrouper_depuis_base
 from gazette.sources import load_sources
+from gazette.themes import RunTermine, doit_regrouper
+
+_AVERTI_LE: date | None = None  # jour du dernier « pas assez d'articles » (un par jour)
 
 
 # Pas de `retries` Prefect : la reprise est faite dans fetch.telecharger, qui sait distinguer
@@ -110,6 +121,61 @@ def purger_anciens(settings: Settings, config: ConfigQualite, passage: datetime)
     return purges
 
 
+def markdown_themes(run: RunTermine, lien: str) -> str:
+    m = run.metriques
+    lignes = [
+        f"# Thèmes du {run.jour:%d/%m/%Y}",
+        "",
+        f"{int(m['nb_articles'])} articles, {int(m['nb_themes'])} thèmes, "
+        f"{m['part_bruit']:.0%} de bruit — [run MLflow {run.run_id}]({lien})",
+        "",
+        "| thème | articles | mots-clés |",
+        "|---|---:|---|",
+    ]
+    for t in sorted(run.regroupement.themes, key=lambda t: -t.taille):
+        lignes.append(f"| {t.nom} | {t.taille} | {', '.join(t.mots_cles[:6])} |")
+    return "\n".join(lignes)
+
+
+@task(name="regrouper-du-jour", cache_policy=NO_CACHE)
+def regrouper_du_jour(settings: Settings, passage: datetime) -> str | None:
+    """Une fois par jour, le premier passage après l'heure prévue regroupe les dernières 24 h.
+
+    Un regroupement raté écrit une ligne ERROR mais ne fait pas échouer le passage (la collecte
+    est faite) ; comme il n'y a toujours pas de run du jour, il est retenté au passage suivant.
+    """
+    global _AVERTI_LE
+    logger = get_run_logger()
+    try:
+        config = charger_config(settings.clustering_path)
+        with psycopg.connect(settings.database_url) as conn:
+            dernier = jour_dernier_regroupement(conn)
+        if not doit_regrouper(passage, dernier, config.heure):
+            return None
+        run, nb = regrouper_depuis_base(settings, config, passage, "pipeline")
+        if run is None:
+            if jour_paris(passage) != _AVERTI_LE:
+                _AVERTI_LE = jour_paris(passage)
+                logger.warning(
+                    f"thèmes : pas assez d'articles sur {config.fenetre_heures} h "
+                    f"({nb}, minimum {config.min_articles}) ; nouvel essai au passage suivant"
+                )
+            return None
+        lien = lien_run(settings.mlflow_tracking_uri, run.run_id)
+        m = run.metriques
+        logger.info(
+            f"thèmes : {int(m['nb_themes'])} thèmes, {m['part_bruit']:.0%} de bruit — "
+            f"run {run.run_id}"
+        )
+        create_markdown_artifact(
+            key="themes-du-jour", markdown=markdown_themes(run, lien), description=lien
+        )
+        return run.run_id
+    except Exception:
+        logger.exception("thèmes non calculés ; nouvel essai au passage suivant")
+        return None
+
+
 @flow(name="ingest-feeds")
 def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
     """Collecte chaque source active, puis trie, contrôle, rapporte et purge.
@@ -164,6 +230,8 @@ def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
     resultats = controler_qualite(settings, config, maintenant)
     rapport_qualite(settings, maintenant, resultats)
     purger_anciens(settings, config, maintenant)
+    # TD 5 : après le nettoyage, et seulement au premier passage du jour après 7 h
+    regrouper_du_jour(settings, maintenant)
 
     echecs = [nom for nom, b in bilans.items() if b.statut == "echec"]
     if echecs:
