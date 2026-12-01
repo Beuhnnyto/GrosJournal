@@ -54,39 +54,51 @@ class ConfigRegroupement:
         return {f"{s}.{c}": v for s, cles in self.brut.items() for c, v in cles.items()}
 
 
-def _verifier_type(nom: str, valeur: Any, attendu: type) -> Any:
+def _verifier_type(fichier: str, nom: str, valeur: Any, attendu: type) -> Any:
     # bool est un int pour Python : True n'est accepté que là où un booléen est attendu
     ok = isinstance(valeur, attendu) and (attendu is bool or not isinstance(valeur, bool))
     if attendu is float and isinstance(valeur, int) and not isinstance(valeur, bool):
         ok, valeur = True, float(valeur)
     if not ok:
-        raise ValueError(f"clustering.yaml : {nom} : {NOMS_TYPES[attendu]} attendu")
+        raise ValueError(f"{fichier} : {nom} : {NOMS_TYPES[attendu]} attendu")
     return valeur
 
 
-def charger_config(path: Path) -> ConfigRegroupement:
-    contenu = path.read_bytes()
+def verifier_sections(
+    fichier: str, contenu: bytes, schema: dict[str, dict[str, type]]
+) -> dict[str, dict[str, Any]]:
+    """Lit un YAML à sections et le vérifie contre `schema` : clé absente, en trop ou mal typée =
+    ValueError « <fichier> : section.clé : … ». Sert à clustering.yaml et evaluation.yaml."""
     donnees = yaml.safe_load(contenu) or {}
     if not isinstance(donnees, dict):
-        raise ValueError("clustering.yaml : le fichier doit contenir des sections")
+        raise ValueError(f"{fichier} : le fichier doit contenir des sections")
 
     brut: dict[str, dict[str, Any]] = {}
     for section in donnees:
-        if section not in SCHEMA:
-            raise ValueError(f"clustering.yaml : {section} : section inconnue")
-    for section, cles in SCHEMA.items():
+        if section not in schema:
+            raise ValueError(f"{fichier} : {section} : section inconnue")
+    for section, cles in schema.items():
         valeurs = donnees.get(section)
         if not isinstance(valeurs, dict):
-            raise ValueError(f"clustering.yaml : {section} : manquant")
+            raise ValueError(f"{fichier} : {section} : manquant")
         for cle in valeurs:
             if cle not in cles:
-                raise ValueError(f"clustering.yaml : {section}.{cle} : clé inconnue")
+                raise ValueError(f"{fichier} : {section}.{cle} : clé inconnue")
         brut[section] = {}
         for cle, attendu in cles.items():
             if cle not in valeurs:
-                raise ValueError(f"clustering.yaml : {section}.{cle} : manquant")
-            brut[section][cle] = _verifier_type(f"{section}.{cle}", valeurs[cle], attendu)
+                raise ValueError(f"{fichier} : {section}.{cle} : manquant")
+            brut[section][cle] = _verifier_type(fichier, f"{section}.{cle}", valeurs[cle], attendu)
+    return brut
 
+
+def charger_config(path: Path) -> ConfigRegroupement:
+    return config_depuis_octets(path.read_bytes())
+
+
+def config_depuis_octets(contenu: bytes) -> ConfigRegroupement:
+    """La config d'après le contenu d'un clustering.yaml (fichier, registre ou GitHub)."""
+    brut = verifier_sections("clustering.yaml", contenu, SCHEMA)
     return ConfigRegroupement(
         heure=brut["planification"]["heure"],
         fenetre_heures=brut["planification"]["fenetre_heures"],

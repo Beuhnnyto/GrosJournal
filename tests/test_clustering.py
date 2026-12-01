@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from gazette.clustering import charger_config
+from gazette.clustering import charger_config, config_depuis_octets
 
 FICHIER = Path(__file__).parent.parent / "config" / "clustering.yaml"
 
@@ -64,3 +64,8 @@ def test_refuse_booleen_mal_ecrit(tmp_path):
 def test_l_empreinte_suit_le_fichier(tmp_path):
     chemin = _variante(tmp_path, "min_cluster_size: 4", "min_cluster_size: 5")
     assert charger_config(chemin).empreinte != charger_config(FICHIER).empreinte
+
+
+def test_config_depuis_octets_meme_config():
+    # le registre (TD 6) garde le YAML en texte : la config doit s'en reconstruire à l'identique
+    assert config_depuis_octets(FICHIER.read_bytes()) == charger_config(FICHIER)

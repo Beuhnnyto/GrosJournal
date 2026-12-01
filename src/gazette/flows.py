@@ -13,7 +13,7 @@ from prefect.artifacts import create_markdown_artifact, create_table_artifact
 from prefect.cache_policies import NO_CACHE
 
 from gazette.alerte import changements, envoyer_discord, raison_echec
-from gazette.clustering import charger_config
+from gazette.clustering import charger_config, config_depuis_octets
 from gazette.collect import Bilan, EtatSource, apres_passage, collecter, ligne_journal, ligne_totaux
 from gazette.config import Settings
 from gazette.controles import ResultatControle, enregistrer_controles, etats_precedents, verifier
@@ -22,7 +22,9 @@ from gazette.db import (
     jour_dernier_regroupement,
     lire_etats,
     synchroniser_sources,
+    version_production,
 )
+from gazette.evaluation import charger_evaluation
 from gazette.journal import ecrire_evenement, evenement_passage, evenement_source
 from gazette.modele_themes import NOM_MODELE
 from gazette.qualite import purger, trier_lot
@@ -128,38 +130,46 @@ def markdown_themes(run: RunTermine, lien: str) -> str:
         f"{int(m['nb_articles'])} articles, {int(m['nb_themes'])} thèmes, "
         f"{m['part_bruit']:.0%} de bruit — [run MLflow {run.run_id}]({lien}), "
         f"modèle `{NOM_MODELE}` v{run.version_modele}",
-        "",
-        "| thème | articles | mots-clés |",
-        "|---|---:|---|",
     ]
+    if run.verdict is not None:
+        lignes += ["", f"verdict : **{run.verdict.statut}**, version {run.version}"]
+        lignes += [f"- {r}" for r in run.verdict.raisons]
+        if run.verdict.statut == "recale":
+            lignes += ["", "recalé : thèmes d'hier conservés"]
+            return "\n".join(lignes)
+    lignes += ["", "| thème | articles | mots-clés |", "|---|---:|---|"]
     for t in sorted(run.regroupement.themes, key=lambda t: -t.taille):
         lignes.append(f"| {t.nom} | {t.taille} | {', '.join(t.mots_cles[:6])} |")
     return "\n".join(lignes)
 
 
 def themes_a_faire(settings: Settings, passage: datetime) -> bool:
-    """Vrai au premier passage du jour après l'heure prévue, tant qu'il n'y a pas de run du jour."""
-    config = charger_config(settings.clustering_path)
+    """Vrai au premier passage du jour après l'heure prévue, tant qu'il n'y a pas de run du jour.
+
+    L'heure est celle de la version en service (registre) ; le fichier sert tant qu'il est vide.
+    """
     with psycopg.connect(settings.database_url) as conn:
         dernier = jour_dernier_regroupement(conn)
+        version = version_production(conn)
+    if version is not None:
+        config = config_depuis_octets(version.yaml.encode("utf-8"))
+    else:
+        config = charger_config(settings.clustering_path)
     return doit_regrouper(passage, dernier, config.heure)
 
 
 @task(name="calculer-themes", cache_policy=NO_CACHE)
 def calculer_themes(settings: Settings, passage: datetime, declencheur: str) -> RunTermine | None:
-    """Vecteurs → BERTopic → MLflow (run + version au registre) → base."""
+    """Version en service → vecteurs → BERTopic → MLflow → verdict → base (sauf si recalé)."""
     logger = get_run_logger()
-    config = charger_config(settings.clustering_path)
+    config_eval = charger_evaluation(settings.evaluation_path)
     try:
-        run, nb = regrouper_depuis_base(settings, config, passage, declencheur)
+        run, nb = regrouper_depuis_base(settings, config_eval, passage, declencheur)
     except RegroupementEnCours as exc:
         logger.info(f"thèmes : {exc}")
         return None
     if run is None:
-        logger.warning(
-            f"thèmes : pas assez d'articles sur {config.fenetre_heures} h "
-            f"({nb}, minimum {config.min_articles}) ; pas de run"
-        )
+        logger.warning(f"thèmes : pas assez d'articles ({nb}) ; pas de run")
         return None
     m = run.metriques
     logger.info(
@@ -169,7 +179,25 @@ def calculer_themes(settings: Settings, passage: datetime, declencheur: str) -> 
         f"registre {m['duree_registre_s']} s) — run {run.run_id}, "
         f"modèle {NOM_MODELE} v{run.version_modele}"
     )
+    signaler_verdict(settings, run, logger)
     return run
+
+
+def signaler_verdict(settings: Settings, run: RunTermine, logger) -> None:
+    """Le verdict dans le journal (INFO, WARNING ou ERROR) et, s'il faut agir, sur Discord."""
+    verdict = run.verdict
+    texte = f"thèmes du {run.jour:%d/%m/%Y} : {verdict.statut} (version {run.version})"
+    if verdict.raisons:
+        texte += " — " + " ; ".join(verdict.raisons)
+    niveau = {"accepte": logger.info, "revue": logger.warning, "recale": logger.error}
+    niveau[verdict.statut](texte)
+    if verdict.statut == "accepte" or not settings.discord_webhook_url:
+        return
+    message = {"revue": "🟠 à revoir", "recale": "🔴 recalé (thèmes d'hier conservés)"}
+    try:
+        envoyer_discord(settings.discord_webhook_url, f"{message[verdict.statut]} — {texte}")
+    except httpx.HTTPError as exc:
+        logger.warning(f"alerte Discord non envoyée : {raison_echec(exc)}")
 
 
 @flow(name="regrouper-themes", flow_run_name="themes-{declencheur}")

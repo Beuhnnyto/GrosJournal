@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from gazette.clustering import ConfigRegroupement
+from gazette.evaluation import Verdict
 from gazette.normalisation import MOTS_VIDES
 from gazette.rapport import PARIS, jour_paris
 
@@ -75,6 +76,8 @@ class RunTermine:
     regroupement: Regroupement
     metriques: dict[str, float]
     version_modele: str  # version de gazette-themes-bertopic au registre MLflow
+    version: int | None = None  # version des paramètres (registre versions_modele, TD 6)
+    verdict: Verdict | None = None  # posé par regrouper_depuis_base après l'évaluation (TD 6)
 
 
 def hash_entree(articles: list[ArticleFenetre]) -> str:
@@ -91,19 +94,17 @@ def regrouper(
     """Regroupe les articles. Même entrée (en tout ordre) + même config = même sortie."""
     # imports tardifs : ces bibliothèques mettent plusieurs secondes à charger
     from bertopic import BERTopic
-    from hdbscan import HDBSCAN
     from sklearn.feature_extraction.text import CountVectorizer
-    from umap import UMAP
 
     ordre = sorted(articles, key=lambda a: a.id)  # à entrée égale, ordre égal
+    umap_model, hdbscan_model = composants(config)
     modele = BERTopic(
         embedding_model=None,  # les vecteurs sont fournis (et mis en cache) par vecteurs.py
         # « english » (le défaut) supprimerait tout caractère non ASCII avant le nommage :
         # « présidentielle » deviendrait « prsidentielle ». Les accents sont retirés plus loin.
         language="multilingual",
-        # n_jobs=1 : de toute façon imposé par UMAP dès qu'il y a une graine
-        umap_model=UMAP(**config.umap, n_jobs=1),
-        hdbscan_model=HDBSCAN(**config.hdbscan, metric="euclidean", prediction_data=True),
+        umap_model=umap_model,
+        hdbscan_model=hdbscan_model,
         vectorizer_model=CountVectorizer(
             lowercase=True,
             strip_accents="unicode",
@@ -120,6 +121,36 @@ def regrouper(
     mots = {n: [mot for mot, _ in modele.get_topic(n)] for n in set(numeros) if n != BRUIT}
     themes, affectations = assembler(ordre, numeros, list(probas), mots, config)
     return Regroupement(themes=themes, affectations=affectations, modele=modele)
+
+
+def composants(config: ConfigRegroupement) -> tuple[Any, Any]:
+    """UMAP et HDBSCAN réglés d'après la config : ceux que BERTopic utilise, et ceux que la CI
+    applique seule aux vecteurs d'un instantané (gazette evaluer). Mêmes objets = mêmes groupes."""
+    from hdbscan import HDBSCAN
+    from umap import UMAP
+
+    return (
+        # n_jobs=1 : de toute façon imposé par UMAP dès qu'il y a une graine
+        UMAP(**config.umap, n_jobs=1),
+        HDBSCAN(**config.hdbscan, metric="euclidean", prediction_data=True),
+    )
+
+
+def grouper(vecteurs: np.ndarray, config: ConfigRegroupement) -> list[int]:
+    """Les groupes, sans les noms : UMAP puis HDBSCAN, comme BERTopic. -1 = bruit.
+
+    Les numéros diffèrent de ceux de BERTopic (qui les trie par taille), pas les groupes.
+    """
+    umap_model, hdbscan_model = composants(config)
+    reduits = umap_model.fit_transform(vecteurs)
+    return [int(n) for n in hdbscan_model.fit(reduits).labels_]
+
+
+def affectations_depuis(ids: list[str], etiquettes: list[int]) -> list[Affectation]:
+    """Les affectations d'après des étiquettes brutes (-1 = bruit), pour les métriques."""
+    return [
+        Affectation(i, None if n == BRUIT else n, 1.0) for i, n in zip(ids, etiquettes, strict=True)
+    ]
 
 
 def assembler(
@@ -148,7 +179,7 @@ def assembler(
 
 
 def metriques(affectations: list[Affectation], vecteurs: dict[str, np.ndarray]) -> dict[str, float]:
-    """Nombre de thèmes, taille médiane, part de bruit, silhouette (si au moins 2 thèmes).
+    """Nombre de thèmes, taille médiane, part de bruit, part du plus gros thème, silhouette.
 
     La silhouette (de -1 à 1 : plus c'est haut, mieux les thèmes sont séparés) est calculée sur
     les vecteurs d'origine, distance cosinus, sans le bruit : elle ne dépend pas des réglages UMAP.
@@ -163,6 +194,8 @@ def metriques(affectations: list[Affectation], vecteurs: dict[str, np.ndarray]) 
         "nb_themes": len(tailles),
         "taille_mediane": statistics.median(tailles.values()) if tailles else 0,
         "part_bruit": round((total - len(classes)) / total, 4) if total else 0.0,
+        # un thème qui avale une grosse part des articles classés est un fourre-tout (TD 6)
+        "part_plus_gros_theme": round(max(tailles.values()) / len(classes), 4) if tailles else 0.0,
     }
     if len(tailles) >= 2:
         from sklearn.metrics import silhouette_score

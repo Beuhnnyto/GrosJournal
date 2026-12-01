@@ -12,8 +12,10 @@ from gazette.themes import (
     Affectation,
     ArticleFenetre,
     Theme,
+    affectations_depuis,
     assembler,
     doit_regrouper,
+    grouper,
     hash_entree,
     metriques,
     regrouper,
@@ -136,6 +138,7 @@ def test_metriques_tout_en_bruit():
     m = metriques(_affectations(labels), _vecteurs_separes(labels))
 
     assert (m["nb_themes"], m["taille_mediane"], m["part_bruit"]) == (0, 0, 1.0)
+    assert m["part_plus_gros_theme"] == 0.0
     assert "silhouette" not in m
 
 
@@ -161,3 +164,28 @@ def test_doit_regrouper():
 def test_vecteurs_normes_du_fichier_synthese():
     _, vecteurs = trois_nuages()
     assert all(abs(np.linalg.norm(v) - 1) < 1e-5 for v in vecteurs.values())
+
+
+def test_metriques_plus_gros_theme():
+    labels = [0, 0, 0, 1, None]
+    m = metriques(_affectations(labels), _vecteurs_separes(labels))
+    assert m["part_plus_gros_theme"] == 0.75  # 3 articles sur les 4 classés
+
+
+def test_grouper_comme_bertopic(resultat):
+    # la CI n'a que les vecteurs (pas les textes) : grouper doit donner la même partition que
+    # BERTopic, à la numérotation près (BERTopic renumérote ses thèmes par taille)
+    articles, vecteurs, r = resultat
+    ordre = sorted(a.id for a in articles)
+
+    etiquettes = grouper(np.vstack([vecteurs[i] for i in ordre]), CONFIG)
+
+    bertopic = {a.article_id: a.numero for a in r.affectations}
+    paires = {(e, bertopic[i]) for e, i in zip(etiquettes, ordre, strict=True)}
+    assert len({e for e, _ in paires}) == len(paires) == len({b for _, b in paires})
+    assert len(set(etiquettes) - {-1}) == 3
+
+
+def test_affectations_depuis():
+    a = affectations_depuis(["x", "y"], [2, -1])
+    assert a == [Affectation("x", 2, 1.0), Affectation("y", None, 1.0)]

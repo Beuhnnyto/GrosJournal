@@ -90,6 +90,9 @@ services:
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       # thèmes du jour (TD 5) : sans serveur MLflow, pas de thèmes (ils ne seraient pas tracés)
       MLFLOW_TRACKING_URI: http://mlflow:5000
+      # d'où viennent les nouvelles versions de réglages (TD 6) : vide = ./config/clustering.yaml
+      # (développement) ; github:Beuhnnyto/GrosJournal@main sur le serveur
+      CONFIG_DEPUIS: ${CONFIG_DEPUIS:-}
     volumes:
       - ./data:/app/data
       - ./sources.csv:/app/sources.csv:ro
