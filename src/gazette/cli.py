@@ -9,7 +9,6 @@ import httpx
 import psycopg
 
 from gazette.alerte import envoyer_discord, raison_echec
-from gazette.clustering import charger_config
 from gazette.collect import SEUIL_SOMMEIL
 from gazette.config import Settings
 from gazette.db import (
@@ -19,9 +18,8 @@ from gazette.db import (
     reveiller,
     tableau_sources,
     themes_du_jour,
-    vider_tri,
 )
-from gazette.qualite import trier_lot
+from gazette.qualite import retrier_tout
 from gazette.regles import charger_regles
 from gazette.sources import Source
 from gazette.storage import nettoyer_payloads
@@ -53,8 +51,7 @@ def _retrier(settings: Settings) -> None:
     config = charger_regles(settings.regles_path)
     migrer(settings.database_url)
     with psycopg.connect(settings.database_url) as conn:
-        vider_tri(conn)
-        decisions, erreurs = trier_lot(conn, settings.data_dir, config, datetime.now(UTC))
+        decisions, erreurs = retrier_tout(conn, settings.data_dir, config, datetime.now(UTC))
     gardes = sum(d.regle is None for d in decisions)
     print(f"{gardes} gardés, {len(decisions) - gardes} rejetés")
     for erreur in erreurs:
@@ -77,25 +74,14 @@ def _tracer(settings: Settings, article_id: str) -> None:
 
 
 def _regrouper(settings: Settings) -> None:
-    """Un run tout de suite, sans condition d'heure : pour tester ou rattraper un jour manqué."""
-    from gazette.regroupement import lien_run, regrouper_depuis_base  # long à charger
+    """Un run tout de suite, sans condition d'heure, via le flow Prefect regrouper-themes."""
+    from gazette.flows import regrouper_themes  # long à charger
 
-    config = charger_config(settings.clustering_path)
     migrer(settings.database_url)
-    try:
-        run, nb = regrouper_depuis_base(settings, config, datetime.now(UTC), "manuel")
-    except RuntimeError as exc:
-        sys.exit(str(exc))
-    if run is None:
-        sys.exit(f"pas assez d'articles : {nb} (minimum {config.min_articles})")
-    m = run.metriques
-    print(
-        f"{int(m['nb_themes'])} thèmes sur {int(m['nb_articles'])} articles, "
-        f"{m['part_bruit']:.0%} de bruit, {int(m['vecteurs_calcules'])} vecteur(s) calculé(s), "
-        f"{m['duree_s']} s"
-    )
-    print(f"run {run.run_id} : {lien_run(settings.mlflow_tracking_uri, run.run_id)}")
-    _afficher_themes(settings, run.jour)
+    run_id = regrouper_themes(declencheur="manuel")
+    if run_id is None:
+        sys.exit("pas de run (voir le journal ci-dessus)")
+    _afficher_themes(settings, None)
 
 
 def _afficher_themes(settings: Settings, jour: date | None) -> None:
@@ -107,7 +93,8 @@ def _afficher_themes(settings: Settings, jour: date | None) -> None:
     run, themes = resultat
     print(
         f"run {run['run_id']} — {run['jour']:%d/%m/%Y} — {run['nb_articles']} articles, "
-        f"{run['part_bruit']:.0%} de bruit"
+        f"{run['part_bruit']:.0%} de bruit — modèle gazette-themes-bertopic "
+        f"v{run['version_modele']}"
     )
     for t in themes:
         print(f"{t['taille']:>4}  {t['nom']:<40} {', '.join(t['mots_cles'][:5])}")
@@ -149,13 +136,18 @@ def main() -> None:
         migrer(settings.database_url)
         ingest_feeds(sources_path=args.sources)
     elif args.command == "serve":
+        from prefect import serve
         from prefect.schedules import Cron
 
-        from gazette.flows import ingest_feeds
+        from gazette.flows import ingest_feeds, regrouper_themes
 
         migrer(settings.database_url)
-        ingest_feeds.serve(
-            name="toutes-les-30-min", schedules=[Cron(PLANNING, timezone="Europe/Paris")]
+        # deux déploiements : le passage planifié, et les thèmes à la demande (bouton « Run »)
+        serve(
+            ingest_feeds.to_deployment(
+                name="toutes-les-30-min", schedules=[Cron(PLANNING, timezone="Europe/Paris")]
+            ),
+            regrouper_themes.to_deployment(name="a-la-demande"),
         )
     elif args.command == "etat":
         _etat(settings)

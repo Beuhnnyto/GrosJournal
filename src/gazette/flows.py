@@ -3,7 +3,7 @@ puis, une fois par jour, le regroupement en thèmes (TD 5)."""
 
 import time
 from dataclasses import asdict
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -24,14 +24,13 @@ from gazette.db import (
     synchroniser_sources,
 )
 from gazette.journal import ecrire_evenement, evenement_passage, evenement_source
+from gazette.modele_themes import NOM_MODELE
 from gazette.qualite import purger, trier_lot
 from gazette.rapport import calculer_stats, construire_rapport, ecrire_rapport, jour_paris
 from gazette.regles import ConfigQualite, charger_regles
 from gazette.regroupement import lien_run, regrouper_depuis_base
 from gazette.sources import load_sources
 from gazette.themes import RunTermine, doit_regrouper
-
-_AVERTI_LE: date | None = None  # jour du dernier « pas assez d'articles » (un par jour)
 
 
 # Pas de `retries` Prefect : la reprise est faite dans fetch.telecharger, qui sait distinguer
@@ -127,7 +126,8 @@ def markdown_themes(run: RunTermine, lien: str) -> str:
         f"# Thèmes du {run.jour:%d/%m/%Y}",
         "",
         f"{int(m['nb_articles'])} articles, {int(m['nb_themes'])} thèmes, "
-        f"{m['part_bruit']:.0%} de bruit — [run MLflow {run.run_id}]({lien})",
+        f"{m['part_bruit']:.0%} de bruit — [run MLflow {run.run_id}]({lien}), "
+        f"modèle `{NOM_MODELE}` v{run.version_modele}",
         "",
         "| thème | articles | mots-clés |",
         "|---|---:|---|",
@@ -137,43 +137,53 @@ def markdown_themes(run: RunTermine, lien: str) -> str:
     return "\n".join(lignes)
 
 
-@task(name="regrouper-du-jour", cache_policy=NO_CACHE)
-def regrouper_du_jour(settings: Settings, passage: datetime) -> str | None:
-    """Une fois par jour, le premier passage après l'heure prévue regroupe les dernières 24 h.
+def themes_a_faire(settings: Settings, passage: datetime) -> bool:
+    """Vrai au premier passage du jour après l'heure prévue, tant qu'il n'y a pas de run du jour."""
+    config = charger_config(settings.clustering_path)
+    with psycopg.connect(settings.database_url) as conn:
+        dernier = jour_dernier_regroupement(conn)
+    return doit_regrouper(passage, dernier, config.heure)
 
-    Un regroupement raté écrit une ligne ERROR mais ne fait pas échouer le passage (la collecte
-    est faite) ; comme il n'y a toujours pas de run du jour, il est retenté au passage suivant.
-    """
-    global _AVERTI_LE
+
+@task(name="calculer-themes", cache_policy=NO_CACHE)
+def calculer_themes(settings: Settings, passage: datetime, declencheur: str) -> RunTermine | None:
+    """Vecteurs → BERTopic → MLflow (run + version au registre) → base."""
     logger = get_run_logger()
-    try:
-        config = charger_config(settings.clustering_path)
-        with psycopg.connect(settings.database_url) as conn:
-            dernier = jour_dernier_regroupement(conn)
-        if not doit_regrouper(passage, dernier, config.heure):
-            return None
-        run, nb = regrouper_depuis_base(settings, config, passage, "pipeline")
-        if run is None:
-            if jour_paris(passage) != _AVERTI_LE:
-                _AVERTI_LE = jour_paris(passage)
-                logger.warning(
-                    f"thèmes : pas assez d'articles sur {config.fenetre_heures} h "
-                    f"({nb}, minimum {config.min_articles}) ; nouvel essai au passage suivant"
-                )
-            return None
-        lien = lien_run(settings.mlflow_tracking_uri, run.run_id)
-        m = run.metriques
-        logger.info(
-            f"thèmes : {int(m['nb_themes'])} thèmes, {m['part_bruit']:.0%} de bruit — "
-            f"run {run.run_id}"
+    config = charger_config(settings.clustering_path)
+    run, nb = regrouper_depuis_base(settings, config, passage, declencheur)
+    if run is None:
+        logger.warning(
+            f"thèmes : pas assez d'articles sur {config.fenetre_heures} h "
+            f"({nb}, minimum {config.min_articles}) ; pas de run"
         )
-        create_markdown_artifact(
-            key="themes-du-jour", markdown=markdown_themes(run, lien), description=lien
-        )
-        return run.run_id
-    except Exception:
-        logger.exception("thèmes non calculés ; nouvel essai au passage suivant")
         return None
+    m = run.metriques
+    logger.info(
+        f"thèmes : {int(m['nb_themes'])} thèmes sur {int(m['nb_articles'])} articles, "
+        f"{m['part_bruit']:.0%} de bruit, {m['duree_s']} s "
+        f"(vecteurs {m['duree_vecteurs_s']} s, regroupement {m['duree_regroupement_s']} s, "
+        f"registre {m['duree_registre_s']} s) — run {run.run_id}, "
+        f"modèle {NOM_MODELE} v{run.version_modele}"
+    )
+    return run
+
+
+@flow(name="regrouper-themes", flow_run_name="themes-{declencheur}")
+def regrouper_themes(declencheur: str = "manuel") -> str | None:
+    """Les thèmes des dernières 24 h, tout de suite. Renvoie l'id du run MLflow (None : pas de run).
+
+    Lancé par `ingest-feeds` une fois par jour (declencheur=pipeline), par `gazette regrouper`,
+    ou par le bouton « Run » du déploiement regrouper-themes/a-la-demande dans l'UI Prefect.
+    """
+    settings = Settings.from_env()
+    run = calculer_themes(settings, datetime.now(UTC), declencheur)
+    if run is None:
+        return None
+    lien = lien_run(settings.mlflow_tracking_uri, run.run_id)
+    create_markdown_artifact(
+        key="themes-du-jour", markdown=markdown_themes(run, lien), description=lien
+    )
+    return run.run_id
 
 
 @flow(name="ingest-feeds")
@@ -230,8 +240,14 @@ def ingest_feeds(sources_path: str | None = None) -> dict[str, dict]:
     resultats = controler_qualite(settings, config, maintenant)
     rapport_qualite(settings, maintenant, resultats)
     purger_anciens(settings, config, maintenant)
-    # TD 5 : après le nettoyage, et seulement au premier passage du jour après 7 h
-    regrouper_du_jour(settings, maintenant)
+    # TD 5 : après le nettoyage, et seulement au premier passage du jour après 7 h. Un
+    # regroupement raté écrit une ligne ERROR mais ne fait pas échouer le passage (la collecte
+    # est faite) ; comme il n'y a toujours pas de run du jour, il est retenté au passage suivant.
+    try:
+        if themes_a_faire(settings, maintenant):
+            regrouper_themes(declencheur="pipeline")
+    except Exception:
+        logger.exception("thèmes non calculés ; nouvel essai au passage suivant")
 
     echecs = [nom for nom, b in bilans.items() if b.statut == "echec"]
     if echecs:

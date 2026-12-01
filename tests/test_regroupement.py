@@ -5,6 +5,7 @@ import pytest
 from synthese import EncodeurSynthetique, trois_nuages
 
 from gazette.clustering import charger_config
+from gazette.modele_themes import NOM_MODELE
 from gazette.regroupement import executer_run
 from gazette.suivi import EXPERIENCE
 from gazette.vecteurs import CacheMemoire
@@ -51,7 +52,14 @@ def test_executer_run(mlflow_local):
     assert lu.data.tags["declencheur"] == "test"
     assert lu.data.tags["git_commit"] == "abc1234"
     artefacts = {a.path for a in mlflow_local.MlflowClient().list_artifacts(run.run_id)}
-    assert {"themes.json", "affectations.csv", "clustering.yaml", "modele"} <= artefacts
+    assert {"themes.json", "affectations.csv", "clustering.yaml"} <= artefacts
+    # le BERTopic est une version du registre, rattachée à ce run
+    assert run.version_modele == "1"
+    assert lu.data.tags["version_modele"] == "1"
+    version = mlflow_local.MlflowClient().get_model_version(NOM_MODELE, "1")
+    assert version.run_id == run.run_id
+    for etape in ("vecteurs", "regroupement", "registre", "suivi"):
+        assert lu.data.metrics[f"duree_{etape}_s"] >= 0
 
     # second run, mêmes articles : tout vient du cache, même entrée, mêmes thèmes
     encore = _lancer(articles, cache, EncodeurSynthetique(graine=99))
@@ -61,6 +69,37 @@ def test_executer_run(mlflow_local):
         (a.article_id, a.numero) for a in run.regroupement.affectations
     ]
     assert encore.run_id != run.run_id
+    assert encore.version_modele == "2"
+
+
+def test_modele_rechargeable(mlflow_local, monkeypatch):
+    """La version du registre se recharge et classe un texte, sans le vrai modèle de vecteurs."""
+    import mlflow.pyfunc
+
+    from gazette import modele_themes
+
+    articles, _ = trois_nuages()
+    encodeur = EncodeurSynthetique()
+    run = _lancer(articles, CacheMemoire(), encodeur)
+    charge = mlflow.pyfunc.load_model(f"models:/{NOM_MODELE}/{run.version_modele}")
+
+    modele = charge.unwrap_python_model()
+    assert isinstance(modele, modele_themes.ModeleThemes)
+    modele.encodeur = _Encodeur(encodeur)  # pas de téléchargement de 470 Mo dans les tests
+    article = articles[0]
+    numero = next(a.numero for a in run.regroupement.affectations if a.article_id == article.id)
+    sortie = charge.predict([article.texte])
+    assert int(sortie["theme"].iloc[0]) == numero
+
+
+class _Encodeur:
+    """Habille l'encodeur synthétique avec l'interface `encode` de sentence-transformers."""
+
+    def __init__(self, encodeur):
+        self.encodeur = encodeur
+
+    def encode(self, textes, normalize_embeddings=True):
+        return self.encodeur(textes)
 
 
 def test_markdown_themes(mlflow_local):
@@ -69,10 +108,10 @@ def test_markdown_themes(mlflow_local):
     articles, _ = trois_nuages()
     run = _lancer(articles, CacheMemoire(), EncodeurSynthetique())
 
-    texte = markdown_themes(run, "http://localhost:5000/#/x")
+    texte = markdown_themes(run, "http://127.0.0.1:5000/#/x")
 
     assert texte.startswith("# Thèmes du 01/12/2026")
-    assert f"[run MLflow {run.run_id}](http://localhost:5000/#/x)" in texte
+    assert f"[run MLflow {run.run_id}](http://127.0.0.1:5000/#/x)" in texte
     assert texte.count("\n| ") == 1 + len(run.regroupement.themes)  # en-tête + un par thème
 
 

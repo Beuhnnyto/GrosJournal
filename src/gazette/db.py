@@ -169,31 +169,65 @@ def enregistrer_decisions(
     """Range chaque article dans articles_propres ou dans rejets (un seul commit)."""
     with conn.cursor() as cur:
         for d in decisions:
-            a = d.article
-            valeurs = {
-                "id": a.id,
-                "source": a.source,
-                "lien": a.lien,
-                "titre": a.titre,
-                "resume": a.resume,
-                "publie_le": a.publie_le,
-                "date_estimee": a.date_estimee,
-                "rubrique": a.rubrique,
-                "chemin_brut": a.chemin_brut,
-                "recupere_le": a.recupere_le,
-                "traite_le": traite_le,
-                "regle": d.regle,
-                "detail": d.detail,
-                "doublon_de": d.doublon_de,
-            }
-            cur.execute(PROPRE if d.regle is None else REJET, valeurs)
+            cur.execute(PROPRE if d.regle is None else REJET, _valeurs(d, traite_le))
     conn.commit()
 
 
-def vider_tri(conn: psycopg.Connection) -> None:
-    """Oublie tout le tri (avant `gazette retrier`) ; les fichiers bruts ne sont pas touchés."""
-    conn.execute("TRUNCATE articles_propres, rejets")
-    conn.commit()
+def _valeurs(d: Decision, traite_le: datetime) -> dict[str, Any]:
+    a = d.article
+    return {
+        "id": a.id,
+        "source": a.source,
+        "lien": a.lien,
+        "titre": a.titre,
+        "resume": a.resume,
+        "publie_le": a.publie_le,
+        "date_estimee": a.date_estimee,
+        "rubrique": a.rubrique,
+        "chemin_brut": a.chemin_brut,
+        "recupere_le": a.recupere_le,
+        "traite_le": traite_le,
+        "regle": d.regle,
+        "detail": d.detail,
+        "doublon_de": d.doublon_de,
+    }
+
+
+PROPRE_A_JOUR = PROPRE.replace(
+    "ON CONFLICT (id) DO NOTHING",
+    "ON CONFLICT (id) DO UPDATE SET source = EXCLUDED.source, lien = EXCLUDED.lien,"
+    " titre = EXCLUDED.titre, extrait = EXCLUDED.extrait, publie_le = EXCLUDED.publie_le,"
+    " date_estimee = EXCLUDED.date_estimee, rubrique = EXCLUDED.rubrique,"
+    " chemin_brut = EXCLUDED.chemin_brut, recupere_le = EXCLUDED.recupere_le,"
+    " traite_le = EXCLUDED.traite_le",
+)
+
+
+def textes_propres(conn: psycopg.Connection) -> dict[str, tuple[str, str]]:
+    """{id: (titre, extrait)} de tous les articles propres."""
+    cur = conn.execute("SELECT id, titre, extrait FROM articles_propres")
+    return {i: (t, e) for i, t, e in cur.fetchall()}
+
+
+def remplacer_tri(
+    conn: psycopg.Connection,
+    decisions: Sequence[Decision],
+    traite_le: datetime,
+    vecteurs_perimes: Sequence[str],
+) -> None:
+    """Remplace le tri par `decisions` (gazette retrier), en une transaction.
+
+    Pas de TRUNCATE : `embeddings` et `articles_themes` (TD 5) pointent vers articles_propres.
+    Un article qui reste propre garde sa ligne, donc son vecteur et ses thèmes passés ; un article
+    devenu rejeté quitte articles_propres (et, en cascade, ses vecteurs et ses affectations).
+    """
+    rejetes = [d.article.id for d in decisions if d.regle is not None]
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute("DELETE FROM rejets")
+        cur.execute("DELETE FROM articles_propres WHERE id = ANY(%s)", (rejetes,))
+        cur.execute("DELETE FROM embeddings WHERE article_id = ANY(%s)", (list(vecteurs_perimes),))
+        for d in decisions:
+            cur.execute(PROPRE_A_JOUR if d.regle is None else REJET, _valeurs(d, traite_le))
 
 
 def purger_rejets(conn: psycopg.Connection, avant: datetime) -> int:
@@ -261,7 +295,8 @@ def enregistrer_regroupement(conn: psycopg.Connection, run: RunTermine) -> None:
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             "INSERT INTO regroupements (run_id, jour, fenetre_debut, fenetre_fin, nb_articles,"
-            " hash_entree, nb_themes, part_bruit) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            " hash_entree, nb_themes, part_bruit, version_modele)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (
                 run.run_id,
                 run.jour,
@@ -271,6 +306,7 @@ def enregistrer_regroupement(conn: psycopg.Connection, run: RunTermine) -> None:
                 run.hash_entree,
                 int(m["nb_themes"]),
                 m["part_bruit"],
+                run.version_modele,
             ),
         )
         ids: dict[int, int] = {}

@@ -73,14 +73,16 @@ un article, et pourquoi a-t-il été gardé ou rejeté : `docker compose exec wo
 ### Thèmes du jour (TD 5)
 
 Chaque jour, au premier passage après 7 h (heure de Paris), le pipeline regroupe les articles
-propres des dernières 24 h en thèmes nommés (BERTopic) et trace le run dans MLflow :
-http://localhost:5000, expérience `gazette-themes`. Les réglages sont dans
+propres des dernières 24 h en thèmes nommés (BERTopic) via le flow Prefect `regrouper-themes`,
+et trace le run dans MLflow : http://127.0.0.1:5000, expérience `gazette-themes` ; chaque modèle
+BERTopic y devient une version de `gazette-themes-bertopic` (registre, alias `en-base` = celle des
+thèmes en base). Les réglages sont dans
 `config/clustering.yaml` ; le fonctionnement, les paramètres et où lire les runs, dans
 [docs/mlops.md](docs/mlops.md).
 
 ```bash
 docker compose exec worker gazette themes      # les thèmes du jour et le run qui les a produits
-docker compose exec worker gazette regrouper   # forcer un run maintenant
+docker compose exec worker gazette regrouper   # forcer un run maintenant (flow Prefect)
 ```
 
 Le premier run télécharge le modèle de vecteurs (environ 470 Mo, gardé dans le volume `modeles`).
@@ -118,7 +120,7 @@ src/gazette/   sources.py (lecture de sources.csv) · fetch.py (téléchargement
                qualite.py (tri d'un passage, purge) · controles.py · alerte.py (Discord)
                rapport.py (rapport de qualité)
                clustering.py (réglages) · vecteurs.py (vecteurs, cache) · themes.py (BERTopic)
-               suivi.py (MLflow) · regroupement.py (un run assemblé)
+               suivi.py (MLflow) · modele_themes.py (registre) · regroupement.py (un run)
                migrations/ (Alembic) · flows.py (flow Prefect) · cli.py (commande `gazette`)
 tests/         tests unitaires ; tests/fixtures/ = flux réels enregistrés ;
                tests/serveur.py = serveur HTTP local (tests « source en panne », « deux passages »)
